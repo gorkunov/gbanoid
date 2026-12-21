@@ -59,7 +59,8 @@ Special blocks:
 - **Shield generator** - every brick within two cells is outlined and cannot be
   hurt until the generator itself (two hits) is destroyed.
 - **Mirror** (`/` and `\`) - turns the ball through 90 degrees. Unbreakable.
-- **Magnet** - bends the path of balls passing nearby. Two hits.
+- **Magnet** - bends the path of balls passing nearby, with rings showing its
+  field while it pulls. Two hits.
 - **Hidden** - only visible while a ball is close.
 
 ## Capsules

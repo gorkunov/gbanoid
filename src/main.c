@@ -364,7 +364,19 @@ static void burst(int x, int y, int colour, int count, int power) {
                  14 + rnd_range(14), colour);
 }
 
-HOT static void update_particles(void) {
+HOT /* A firework: two rings of sparks flying outwards. */
+static void ring(int x, int y) {
+    static const s16 dir[12][2] = {
+        { 256, 0 }, { 222, 128 }, { 128, 222 }, { 0, 256 }, { -128, 222 }, { -222, 128 },
+        { -256, 0 }, { -222, -128 }, { -128, -222 }, { 0, -256 }, { 128, -222 }, { 222, -128 },
+    };
+    for (int i = 0; i < 12; i++) {
+        particle(x, y, dir[i][0] * 2, dir[i][1] * 2 - 120, 26, i & 1 ? 14 : 11);
+        if (i & 1) particle(x, y, dir[i][0], dir[i][1] - 80, 20, 13);
+    }
+}
+
+static void update_particles(void) {
     for (int i = 0; i < MAX_PARTS; i++) {
         Particle *p = &parts[i];
         if (!p->life) continue;
@@ -487,8 +499,8 @@ static void queue_boom(int c, int r, int delay) {
 
 static void drop_capsule(int x, int y) {
     /* the longer since the last capsule, the likelier the next one */
-    int chance = 8 + drought * 2;
-    if (chance > 45) chance = 45;
+    int chance = 14 + drought * 3;
+    if (chance > 55) chance = 55;
     if (MUT(M_DROPS2)) chance *= 2;
     if (SYN(S_RUSH)) chance *= 3;
     if (SYN(S_JACKPOT)) chance *= 5;
@@ -498,8 +510,8 @@ static void drop_capsule(int x, int y) {
     for (int i = 0; i < MAX_CAPS; i++) if (!caps[i].active) { cp = &caps[i]; break; }
     if (!cp) return;
     drought = 0;
-    int bad_chance = 20 + level;
-    if (bad_chance > 45) bad_chance = 45;
+    int bad_chance = 10 + level / 2;              /* mostly good ones, a little less so later on */
+    if (bad_chance > 30) bad_chance = 30;
     if (MUT(M_STAKES)) bad_chance += 25;
     int bad = rnd_range(100) < bad_chance;
     int first = bad ? NUM_GOOD_CAPSULES : 0;
@@ -556,12 +568,13 @@ static int hit_brick(int c, int r, int power) {
     if (t == B_TNT || (MUT(M_VOLATILE) && rnd_range(100) < (SYN(S_FIRESTORM) ? 35 : 12))) queue_boom(c, r, 4);
     else drop_capsule(x, y);
     if (!bricks_left && !finale) {            /* the last brick goes out with a bang */
-        finale = 50;
-        hitstop = 3;
-        flash = 6;
-        if (shake < 6) shake = 6;
+        finale = 56;
+        hitstop = 6;
+        flash = 8;
+        shake = 22;
         burst(x, y, 11, 10, 460);
         burst(x, y, 13, 8, 340);
+        for (int i = 0; i < MAX_CAPS; i++) caps[i].active = 0;
     }
     return 1;
 }
@@ -983,6 +996,7 @@ HOT static void gravity_steer(void) {
 
 HOT static void update_balls(void) {
     int pal = OP_BALL + (fx[FX_BREAKER] ? 1 : (fx[FX_BLAST] ? 2 : 0));
+    if (finale) pal = OP_BALL + ((frame >> 2) & 3) % 3;          /* glowing, about to burst */
     int bend_tick = !(frame & 3), trail = fx[FX_BREAKER] || fx[FX_BLAST];
     if (catch_timer) catch_timer--;
     if (fx[FX_GRAVITY] && !(frame & 7)) gravity_steer();
@@ -1004,7 +1018,9 @@ HOT static void update_balls(void) {
                 if (MUT(M_WIND)) { b->dx += wind * 9; bent = 1; }
                 for (int m = 0; m < num_magnets; m++) {
                     int ddx = brick_x(magnets[m].c) - px, ddy = brick_y(magnets[m].r) - py;
-                    if (iabs(ddx) < 48 && iabs(ddy) < 36 && iabs(ddx) > 4) { b->dx += ddx > 0 ? 14 : -14; bent = 1; }
+                    if (iabs(ddx) >= 48 || iabs(ddy) >= 36) continue;
+                    magnets[m].timer = 12;        /* pulling: show its field */
+                    if (iabs(ddx) > 4) { b->dx += ddx > 0 ? 14 : -14; bent = 1; }
                 }
                 if (bent) norm_dx(b);
                 if (MUT(M_HEAVY)) { b->dy += 7; norm_dy(b); }
@@ -1028,6 +1044,23 @@ HOT static void update_balls(void) {
         int tile = O_BALL;
         if (b->squash & 0x7F) tile += b->squash & 0x80 ? 2 : 1;
         sprite(px - 4, py - 4, tile, pal, 0, 0, 0);
+    }
+}
+
+/* Waves closing in on every magnet that is pulling a ball. */
+static void draw_magnets(void) {
+    for (int m = 0; m < num_magnets; m++) {
+        if (!magnets[m].timer) continue;
+        magnets[m].timer--;
+        int x = brick_x(magnets[m].c), y = brick_y(magnets[m].r) - 4;
+        for (int k = 0; k < 2; k++) {
+            int d = 15 - (((frame >> 1) & 7) + k * 8);        /* 15 = far out .. 0 = at the block */
+            int n = d < 5 ? 0 : (d < 10 ? 1 : 2), v = d >> 1;
+            sprite(x - 14 - d, y, O_WAVE + n, OP_WAVE, 0, 0, 0);
+            sprite(x + 6 + d, y, O_WAVE + n, OP_WAVE, 0, 0, 1);
+            sprite(x - 8, y - 6 - v, O_WAVE_UP + n * 2, OP_WAVE, 1, 0, 0);
+            sprite(x - 8, y + 6 + v, O_WAVE_DOWN + n * 2, OP_WAVE, 1, 0, 0);
+        }
     }
 }
 
@@ -1509,6 +1542,7 @@ static void play_game(int start_level) {
             mutators_tick();
             update_bricks();
             update_balls();
+            draw_magnets();
             update_shots();
             update_capsules();
             if (state != ST_PLAY) break;            /* a death capsule ended the round */
@@ -1521,6 +1555,18 @@ static void play_game(int start_level) {
             }
             slow = near_last_brick();
             if (finale) {
+                /* the balls drift on in slow motion, then burst one after another */
+                if (finale < 38) {
+                    Ball *b = first_ball();
+                    if (b) {
+                        ring(b->x >> 8, b->y >> 8);
+                        b->active = 0;
+                        sfx_play(SFX_EXPLODE, 0);
+                        if (shake < 10) shake = 10;
+                        flash = 3;
+                    }
+                    if (!first_ball() && finale > 16) finale = 16;
+                }
                 if (--finale) break;
                 for (int i = 0; i < MAX_BALLS; i++) balls[i].active = 0;
                 clear_effects();

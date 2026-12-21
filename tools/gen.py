@@ -931,6 +931,26 @@ def main():
         if i == 0:
             ob.names['O_CAPSULE'] = idx[0]
     ob.add_canvas('O_MYSTERY', capsule('MYSTERY'))
+    # magnet waves: arcs that fade with distance (three strengths), for the
+    # sides (8x8, mirrored for the right) and for above and below (16x8)
+    side = [5, 4, 3, 3, 3, 3, 4, 5]
+    over = [5, 4, 3, 3, 2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 4, 5]
+    for name, wave_w, shape in (('O_WAVE', 8, 'side'), ('O_WAVE_UP', 16, 'up'), ('O_WAVE_DOWN', 16, 'down')):
+        for n, strength in enumerate(('full', 'thin', 'dots')):
+            cv = canvas(wave_w, 8)
+            for i, v in enumerate(side if shape == 'side' else over):
+                if strength == 'dots' and i % 2:
+                    continue
+                x, y = (v, i) if shape == 'side' else (i, v if shape == 'up' else 7 - v)
+                cv[y][x] = n + 1
+                if strength == 'full':
+                    if shape == 'side':
+                        cv[y][x + 1] = 2
+                    else:
+                        cv[y + (1 if shape == 'up' else -1)][x] = 2
+            idx = ob.add_canvas(None, cv)
+            if n == 0:
+                ob.names[name] = idx[0]
     for size in (3, 2, 1):
         for col in range(1, 16):
             p = canvas(8, 8)
@@ -961,11 +981,12 @@ def main():
         op[6 + i][1:7] = [mul(base, 0.25), mul(base, 0.50), mul(base, 0.72), base, mix(base, WHITE, 0.5), WHITE]
     op[13][1:4] = [(255, 80, 60), (255, 222, 120), (255, 255, 255)]
     op[12][1:16] = PARTICLE_PAL
+    op[14][1:4] = [(255, 190, 245), (240, 120, 250), (176, 96, 228)]
     c.append(c_array('u16', 'gfx_obj_pal', [rgb(v) for bank in op for v in bank], '0x%04X'))
     c.append(c_array('u8', 'capsule_pal', [6 + cls for _, cls in CAPSULES]))
     c.append(c_array('u16', 'capsule_glow', [rgb(mul(b, 0.25)) for b in CAPSULE_BASES] +
                      [rgb(mix(b, WHITE, 0.80)) for b in CAPSULE_BASES], '0x%04X'))
-    defs.update(OP_PADDLE=0, OP_BALL=3, OP_CAPSULE=6, OP_MYSTERY=11, OP_SHOT=13, OP_PARTICLE=12)
+    defs.update(OP_PADDLE=0, OP_BALL=3, OP_CAPSULE=6, OP_MYSTERY=11, OP_SHOT=13, OP_PARTICLE=12, OP_WAVE=14)
     defs['NUM_CAPSULE_PALS'] = len(CAPSULE_BASES)
     for i, (name, _) in enumerate(CAPSULES):
         defs['CAP_' + name] = i
