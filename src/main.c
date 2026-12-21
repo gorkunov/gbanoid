@@ -24,6 +24,10 @@
 #define SB_OVER 31                /* BG3: shield and armour marks drawn over bricks */
 #define FIELD_TILES 28            /* playfield width in tiles, between the walls */
 #define HUD_X 20                  /* lives and score sit in the top wall, right corner */
+#define HUD_L (HUD_X - 5)          /* left end of the readout: slow-mo charges */
+#define VERSION "V1.2"
+#define FOCUS_USES 10              /* slow-mo charges per stage */
+#define FOCUS_TIME 120            /* frames one charge lasts */
 #define START_LIVES 5
 #define MAX_LIVES 9
 
@@ -142,6 +146,8 @@ static int state, state_timer, paused, built, reveal_all;
 static int level, lives, bricks_left, combo, drought;
 static int wind, wind_timer, rain_timer, regen_timer, level_time;
 static int hitstop, flash, finale, slow;
+static int focus_left, focus_timer, shown_focus;   /* slow-mo: the world crawls, the paddle does not */
+static int oam_limit = 128 - 14, pad_oam;         /* the paddle is drawn last, in sprites kept back for it */
 static u32 score, hiscore, shown_score;
 static int shown_lives, new_best;
 static int msg_timer, shake, shake_x, shake_y, flip;
@@ -200,7 +206,7 @@ static int brick_y(int r) { return FIELD_T + r * 8 + 4; }
 /* All sprites are 8 pixels tall, which keeps the upside-down mode simple. */
 HOT static void sprite(int x, int y, int tile, int pal, int shape, int size, int hflip) {
     x += shake_x; y += shake_y;
-    if (oam_n >= 128 || x <= -32 || x >= SCREEN_W || y <= -8 || y >= SCREEN_H) return;
+    if (oam_n >= oam_limit || x <= -32 || x >= SCREEN_W || y <= -8 || y >= SCREEN_H) return;
     if (flip) y = SCREEN_H - 8 - y;
     u16 *o = &oam_buf[oam_n++ * 4];
     o[0] = (y & 0xFF) | shape << 14;
@@ -412,6 +418,11 @@ static void hud_update(void) {
         shown_lives = lives;
         print(HUD_X, 0, PAL_BRICK + 0, "$");
         print_num(HUD_X + 1, 0, PAL_TEXT, lives, 1);
+    }
+    if (shown_focus != focus_left) {
+        shown_focus = focus_left;
+        print(HUD_L + 1, 0, focus_left ? PAL_BRICK + 4 : PAL_WALL, "&");
+        print_num(HUD_L + 2, 0, focus_left ? PAL_TEXT : PAL_WALL, focus_left, 2);
     }
     if (shown_score != score) {
         shown_score = score;
@@ -709,7 +720,7 @@ HOT static int cell_at(int x, int y) {
 static void draw_shield(void) {
     volatile u16 *m = SCREENBLOCK(SB_FIELD) + (flip ? 0 : 19) * 32 + 1;
     u16 t = shield ? (T_SHIELD + ((frame >> 3) & 1)) | (PAL_BRICK + 4) << 12 | (flip ? 0x0800 : 0) : 0;
-    int n = flip ? HUD_X - 2 : FIELD_TILES;       /* leave the score window alone */
+    int n = flip ? HUD_L - 1 : FIELD_TILES;       /* leave the score window alone */
     for (int i = 0; i < n; i++) m[i] = t;
 }
 
@@ -1043,6 +1054,7 @@ HOT static void update_balls(void) {
         if (fx[FX_GHOST] && !b->stuck && py < 116 && (frame + i * 7) % 28 >= 7) continue;
         int tile = O_BALL;
         if (b->squash & 0x7F) tile += b->squash & 0x80 ? 2 : 1;
+        b->spare = oam_n;                         /* where its sprite is, for slow-mo */
         sprite(px - 4, py - 4, tile, pal, 0, 0, 0);
     }
 }
@@ -1115,6 +1127,7 @@ static void lose_life(void) {
     int centre = (pad_x >> 8) + pad_w / 2;
     for (int i = 0; i < MAX_BALLS; i++) balls[i].active = 0;
     clear_effects();
+    focus_timer = 0;
     burst(centre, PADDLE_Y + 3, 14, 14, 420);
     burst(centre, PADDLE_Y + 3, 11, 10, 300);
     burst(centre, PADDLE_Y + 3, 15, 8, 360);
@@ -1174,7 +1187,7 @@ static void draw_paddle(int x, int pal) {
 static void update_paddle(int control) {
     if (pad_bump) pad_bump--;
     if (control) {
-        int speed = (keys & (KEY_B | KEY_R)) ? 1300 : 800;
+        int speed = (keys & KEY_R) ? 1300 : 800;
         if (fx[FX_ANCHOR]) speed = 330;
         int dir = (keys & KEY_RIGHT ? 1 : 0) - (keys & KEY_LEFT ? 1 : 0);
         if (fx[FX_REVERSE]) dir = -dir;
@@ -1191,8 +1204,11 @@ static void update_paddle(int control) {
         if (pad_x > (FIELD_R - pad_w) << 8) { pad_x = (FIELD_R - pad_w) << 8; pad_v = 0; }
     }
     int pal = OP_PADDLE + (fx[FX_CATCH] ? 1 : (fx[FX_LASER] ? 2 : 0));
+    pad_oam = oam_n;
+    oam_limit = 128;
     draw_paddle(pad_x >> 8, pal);
     if (fx[FX_TWIN] && (fx[FX_TWIN] > 90 || (frame & 4))) draw_paddle(paddle_left(1), pal);
+    oam_limit = 128 - 14;
 }
 
 static void update_shots(void) {
@@ -1278,7 +1294,7 @@ static void draw_field_frame(void) {
                 for (int x = 1; x < 29; x++)
                     m[y * 32 + x] = (x % 4 == 2 ? T_WALL_HJ : T_WALL_H) | PAL_WALL << 12 | vf;
         }
-    for (int x = HUD_X - 1; x < 29; x++) m[x] = T_PANEL | PAL_TEXT << 12;     /* readout window */
+    for (int x = HUD_L; x < 29; x++) m[x] = T_PANEL | PAL_TEXT << 12;     /* readout window */
 }
 
 static void roll_mutators(void) {
@@ -1333,6 +1349,8 @@ static void load_level(void) {
     if (SYN(S_LIVING)) { lives += 2; if (lives > MAX_LIVES) lives = MAX_LIVES; }
     drought = 3;
     shake = msg_timer = hitstop = flash = finale = slow = 0;
+    focus_left = FOCUS_USES;
+    focus_timer = 0;
     wind = rnd() & 1 ? 1 : -1;
     rain_timer = 500;
     wind_timer = 420;
@@ -1346,7 +1364,7 @@ static void load_level(void) {
     rebuild_grid();
     set_backdrop(level);
     shown_score = ~0u;
-    shown_lives = -1;
+    shown_lives = shown_focus = -1;
     hud_update();
     serve();
     state = ST_CARD;
@@ -1468,6 +1486,25 @@ static void play_game(int start_level) {
             continue;
         }
 
+        /* slow-mo: three frames in four only the paddle moves, redrawn in place
+         * (its sprites are the last ones), carrying any ball stuck to it */
+        if (focus_timer && state == ST_PLAY) {
+            focus_timer--;
+            if (frame & 3) {
+                held_presses = pressed & ~KEY_B;
+                oam_n = pad_oam;
+                update_paddle(1);
+                for (int i = 0; i < MAX_BALLS; i++) {
+                    Ball *b = &balls[i];
+                    if (!b->active || !b->stuck || b->spare >= pad_oam) continue;
+                    int x = paddle_left(b->pad) + pad_w / 2 + b->stick_off;
+                    b->x = x << 8;
+                    oam_buf[b->spare * 4 + 1] = (oam_buf[b->spare * 4 + 1] & ~0x1FF) | ((x - 4 + shake_x) & 0x1FF);
+                }
+                continue;
+            }
+        }
+
         animate_palettes();
         if (shake) {
             shake--;
@@ -1479,6 +1516,7 @@ static void play_game(int start_level) {
         }
         if (state == ST_PLAY || state == ST_LOST) {
             if (flash) { REG_BLDCNT = 0x00BF; REG_BLDY = flash * 2; flash--; }
+            else if (focus_timer && state == ST_PLAY) { REG_BLDCNT = 0x00CE; REG_BLDY = 7; }   /* dim the field */
             else REG_BLDCNT = 0;
         }
         if (msg_timer && !--msg_timer) clear_row(msg_row());
@@ -1546,9 +1584,14 @@ static void play_game(int start_level) {
             update_shots();
             update_capsules();
             if (state != ST_PLAY) break;            /* a death capsule ended the round */
-            update_paddle(1);
+            if ((pressed & KEY_B) && focus_left && !focus_timer && !finale) {
+                focus_left--;
+                focus_timer = FOCUS_TIME;
+                sfx_play(SFX_POWER, 0);
+            }
             if (MUT(M_TRAJECTORY)) draw_trajectory();
             update_particles();
+            update_paddle(1);
             if (MUT(M_BLACKOUT)) {
                 Ball *b = first_ball();
                 if (b) move_blackout(b->x >> 8, b->y >> 8);
@@ -1680,7 +1723,8 @@ static int title(int start_level) {
         SCREENBLOCK(SB_FIELD)[19 * 32 + x] = (T_BRICK + (x & 1)) | (PAL_BRICK + 6 - (x / 2) % 7) << 12;
     }
     print(5, 9, PAL_BRICK + 4, "POCKET BRICK BREAKER");
-    print(1, 18, PAL_WALL, "A:LAUNCH/FIRE  B:TURBO MOVE");
+    print(1, 18, PAL_WALL, "A:LAUNCH/FIRE B:SLOW-MO");
+    print(26, 18, PAL_WALL, VERSION);
     fade_in();
 
     int bx = 60 << 8, by = 100 << 8, bvx = 380, bvy = -300;

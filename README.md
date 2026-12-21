@@ -32,7 +32,8 @@ Download `gbanoid.gba` from the
 | Button | Action |
 | --- | --- |
 | D-pad left/right | move the paddle |
-| B or R (hold) | move faster |
+| B | slow motion for two seconds: everything crawls except your paddle. 10 charges per stage, shown next to the hourglass |
+| R (hold) | move faster |
 | A | launch the ball, release a caught ball, fire lasers |
 | START | pause and list the active mutators (SELECT while paused quits to the title) |
 | Title screen | up/down picks a menu line; left/right changes the starting stage (1-50, hold to run through) or turns mutators on/off |
