@@ -1,0 +1,1691 @@
+/* GBANOID - a brick breaker for the Game Boy Advance. */
+#include "gba.h"
+#include "gen.h"
+#include "sfx.h"
+
+/* ------------------------------------------------------------------ layout */
+#define COLS 14
+#define ROWS 14
+#define FIELD_L 8                 /* inner playfield edges, in pixels */
+#define FIELD_R 232
+#define FIELD_T 8
+#define SCREEN_W 240
+#define SCREEN_H 160
+#define PADDLE_Y 146
+#define SHIELD_Y 155
+#define BALL_R 3
+#define PAD_MIN 16
+#define PAD_MAX 80
+#define PAD_START 32
+
+#define SB_TEXT 28                /* BG0: text and HUD */
+#define SB_FIELD 29               /* BG1: bricks and walls */
+#define SB_BACK 30                /* BG2: scrolling backdrop */
+#define SB_OVER 31                /* BG3: shield and armour marks drawn over bricks */
+#define FIELD_TILES 28            /* playfield width in tiles, between the walls */
+#define HUD_X 20                  /* lives and score sit in the top wall, right corner */
+#define START_LIVES 5
+#define MAX_LIVES 9
+
+/* ------------------------------------------------------------------ bricks */
+enum {
+    B_EMPTY,                      /* 1..7 are the plain colours */
+    B_SILVER = 8, B_STEEL, B_GOLD, B_TNT,
+    B_PORTAL_A, B_PORTAL_B,       /* a ball entering one leaves from its partner */
+    B_REGEN,                      /* regrows broken neighbours while it lives */
+    B_GEN,                        /* shield generator: nearby bricks cannot be hurt */
+    B_MIRROR_F, B_MIRROR_B,       /* "/" and "\": turn the ball through 90 degrees */
+    B_MAGNET,                     /* bends the path of balls passing by */
+    B_HIDDEN,                     /* only visible while a ball is close */
+    B_TYPES
+};
+static const u8 base_hp[B_TYPES] = { 0, 1, 1, 1, 1, 1, 1, 1, 2, 3, 1, 1, 1, 1, 2, 2, 1, 1, 2, 1 };
+static const u8 brick_value[B_TYPES] = { 0, 10, 10, 10, 10, 10, 10, 10, 30, 50, 0, 20, 0, 0, 60, 80, 0, 0, 40, 20 };
+static const u8 brick_dust[B_TYPES] = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 7, 2, 4, 14, 8, 8, 15, 11 };
+
+static int is_fixed(int t) {      /* can never be destroyed, never counts towards the stage */
+    return t == B_GOLD || t == B_PORTAL_A || t == B_PORTAL_B || t == B_MIRROR_F || t == B_MIRROR_B;
+}
+
+/* ---------------------------------------------------------------- capsules */
+enum { FX_BREAKER, FX_BLAST, FX_LASER, FX_CATCH, FX_DOUBLE, FX_DIVIDER, FX_GRAVITY, FX_TWIN,
+       FX_REVERSE, FX_GHOST, FX_ANCHOR, FX_COUNT };
+static const u16 fx_time[FX_COUNT] = { 540, 600, 840, 900, 900, 480, 720, 900, 420, 480, 480 };
+
+static const char *const cap_name[NUM_CAPSULES] = {
+    "WIDE PADDLE", "MULTI BALL", "BREAKER", "LASER", "CATCH", "SLOW BALL", "EXTRA LIFE", "SHIELD",
+    "BLAST BALL", "DOUBLE SCORE", "DIVIDER", "GRAVITY BALL", "MIRROR PADDLE",
+    "SHRINK", "FAST BALL", "REVERSE", "GHOST BALL", "HEAVY PADDLE", "DEATH",
+};
+/* how often each capsule turns up, relative to the others in its group */
+static const u8 cap_weight[NUM_CAPSULES] = { 10, 9, 4, 7, 6, 7, 2, 7, 5, 6, 4, 5, 6, 8, 8, 6, 5, 6, 2 };
+
+/* --------------------------------------------------------------- mutators */
+/* Three of these are dealt before every stage (unless switched off). */
+enum {
+    M_MOVING, M_WIND, M_FLIP, M_NOWALLS, M_REGROW, M_ARMOUR, M_FRAGILE, M_INERTIA, M_ELASTIC,
+    M_DROPS2, M_CHAOS, M_TRAJECTORY, M_TURBO, M_HEAVY, M_BLACKOUT, M_VOLATILE, M_TRIPLE, M_STAKES,
+    M_ERRATIC, M_ARMED, M_FRENZY, M_RAIN, M_COUNT
+};
+static const char *const mut_name[M_COUNT] = {
+    "MOVING BRICKS", "WIND", "UPSIDE DOWN", "NO WALLS", "REGROWTH", "ARMOR +1", "FRAGILE", "INERTIA",
+    "ELASTIC PADDLE", "DOUBLE DROPS", "MYSTERY DROPS", "TRAJECTORY", "TURBO", "HEAVY BALL", "BLACKOUT",
+    "VOLATILE", "TRIPLE SERVE", "HIGH STAKES", "ERRATIC", "ARMED", "FRENZY", "BALL RAIN",
+};
+
+/* Two mutators that turn up together unlock a bonus. */
+enum { S_JACKPOT, S_OVERDRIVE, S_LIVING, S_MOMENTUM, S_CALM, S_NIGHT, S_ARMS, S_VOID, S_FIRESTORM,
+       S_ALLIN, S_RUSH, S_COUNT };
+static const struct { u8 a, b; const char *name, *perk; } synergy[S_COUNT] = {
+    { M_DROPS2, M_CHAOS, "JACKPOT", "DROPS X10" },
+    { M_TURBO, M_ERRATIC, "OVERDRIVE", "SCORE X3" },
+    { M_MOVING, M_REGROW, "LIVING WALL", "+2 LIVES" },
+    { M_INERTIA, M_ELASTIC, "MOMENTUM", "GIANT PADDLE" },
+    { M_WIND, M_HEAVY, "CALM", "SLOW BALL" },
+    { M_BLACKOUT, M_TRAJECTORY, "NIGHT VISION", "WIDE LIGHT" },
+    { M_ARMOUR, M_ARMED, "ARMS RACE", "LASER X2" },
+    { M_NOWALLS, M_FLIP, "VOID", "AUTO SHIELD" },
+    { M_VOLATILE, M_RAIN, "FIRESTORM", "MORE BLASTS" },
+    { M_TRIPLE, M_STAKES, "ALL IN", "5 BALL SERVE" },
+    { M_FRAGILE, M_FRENZY, "GLASS RUSH", "DROPS X3" },
+};
+
+/* ------------------------------------------------------------------- state */
+#define MAX_BALLS 40
+#define MAX_CAPS 8
+#define MAX_SHOTS 6
+#define MAX_PARTS 44
+#define MAX_BOOMS 24
+#define MAX_FLASH 10
+#define MAX_MAGNETS 8
+#define MAX_HIDDEN 64
+
+typedef struct {
+    s32 x, y;                     /* centre, 24.8 fixed point */
+    s16 dx, dy;                   /* unit direction, 8.8 */
+    u8 active, stuck, bounces;
+    s8 stick_off;
+    u8 squash;                    /* frames left | 0x80 when squeezed sideways */
+    u8 warp;                      /* frames during which portals let it pass */
+    u8 pad;                       /* which paddle it is stuck to */
+    u8 spare;
+} Ball;
+typedef struct { s16 x; s32 y; u8 type, active; } Capsule;
+typedef struct { s16 x, y; u8 active; } Shot;
+typedef struct { s32 x, y; s16 vx, vy; u8 life, colour; } Particle;
+typedef struct { u8 c, r, timer; } Cell;
+
+enum { ST_CARD, ST_INTRO, ST_PLAY, ST_LOST, ST_CLEAR, ST_GAMEOVER, ST_WIN };
+
+static u8 grid[ROWS][COLS], hp[ROWS][COLS], orig[ROWS][COLS];
+static u8 shielded[ROWS][COLS], shown[ROWS][COLS];
+static u16 respawn[ROWS][COLS];
+static u8 row_timer[ROWS];
+static Ball balls[MAX_BALLS];
+static Capsule caps[MAX_CAPS];
+static Shot shots[MAX_SHOTS];
+static Particle parts[MAX_PARTS];
+static Cell booms[MAX_BOOMS], flashes[MAX_FLASH], magnets[MAX_MAGNETS], hidden[MAX_HIDDEN];
+static int num_magnets, num_hidden;
+static u16 fx[FX_COUNT];
+
+static u32 muts, syns;
+static int opt_mutators = 1;
+#define MUT(m) (muts & (1u << (m)))
+#define SYN(s) (syns & (1u << (s)))
+
+static s32 pad_x;                 /* left edge, 24.8 fixed point */
+static int pad_w, pad_v, pad_bump;
+static int shield, void_timer, serving, catch_timer, shot_cooldown;
+static int ball_speed, base_speed, nballs, split_req;
+static int state, state_timer, paused, built, reveal_all;
+static int level, lives, bricks_left, combo, drought;
+static int wind, wind_timer, rain_timer, regen_timer, level_time;
+static int hitstop, flash, finale, slow;
+static u32 score, hiscore, shown_score;
+static int shown_lives, new_best;
+static int msg_timer, shake, shake_x, shake_y, flip;
+static u32 frame, rng_state = 0x1234ABCD, back_scroll;
+static u16 keys, pressed, held_presses;
+u32 dbg_max_lines;                /* longest frame, in scanlines (for the test harness) */
+u32 dbg_muts;                     /* if set, the test harness's choice of mutators */
+
+static u16 oam_buf[128 * 4];
+static int oam_n, oam_prev;
+
+/* Tells emulators and flash carts that the cartridge has battery-backed SRAM. */
+__attribute__((used, aligned(4))) static const char save_type[] = "SRAM_V113";
+
+/* ----------------------------------------------------------------- helpers */
+void *memcpy(void *dst, const void *src, unsigned n) {
+    u8 *d = dst; const u8 *s = src;
+    while (n--) *d++ = *s++;
+    return dst;
+}
+
+void *memset(void *dst, int v, unsigned n) {
+    volatile u8 *d = dst;          /* volatile: keeps gcc from turning this into a memset call */
+    while (n--) *d++ = v;
+    return dst;
+}
+
+static u32 rnd(void) {
+    rng_state ^= rng_state << 13;
+    rng_state ^= rng_state >> 17;
+    rng_state ^= rng_state << 5;
+    return rng_state;
+}
+
+/* 0..n-1, without a division (the CPU has none, and the software one is slow) */
+static int rnd_range(int n) { return (int)(((rnd() >> 16) * (u32)n) >> 16); }
+
+static int isqrt(int v) {
+    int r = 0;
+    for (int bit = 1 << 14; bit; bit >>= 2) {
+        if (v >= r + bit) { v -= r + bit; r = (r >> 1) + bit; }
+        else r >>= 1;
+    }
+    return r;
+}
+
+#define iabs(v) ((v) < 0 ? -(v) : (v))
+
+/* The inner loops run as ARM code from internal RAM, several times faster than
+ * Thumb code read from the cartridge. */
+#define HOT __attribute__((section(".iwram.text"), target("arm"), noinline))
+static int brick_x(int c) { return FIELD_L + c * 16 + 8; }      /* centre of a cell */
+static int brick_y(int r) { return FIELD_T + r * 8 + 4; }
+
+/* ------------------------------------------------------------------- video */
+/* All sprites are 8 pixels tall, which keeps the upside-down mode simple. */
+HOT static void sprite(int x, int y, int tile, int pal, int shape, int size, int hflip) {
+    x += shake_x; y += shake_y;
+    if (oam_n >= 128 || x <= -32 || x >= SCREEN_W || y <= -8 || y >= SCREEN_H) return;
+    if (flip) y = SCREEN_H - 8 - y;
+    u16 *o = &oam_buf[oam_n++ * 4];
+    o[0] = (y & 0xFF) | shape << 14;
+    o[1] = (x & 0x1FF) | size << 14 | (hflip ? 0x1000 : 0) | (flip ? 0x2000 : 0);
+    o[2] = tile | 1 << 10 | pal << 12;
+}
+
+static void vsync(void) {
+    u32 lines = REG_VCOUNT;
+    lines = lines >= 160 ? lines - 160 : lines + 68;
+    if (lines > dbg_max_lines) dbg_max_lines = lines;
+    bios_vblank_wait();
+    for (int i = 0; i < oam_n * 4; i++) OAM[i] = oam_buf[i];
+    for (int i = oam_n; i < oam_prev; i++) OAM[i * 4] = 0x0200;
+    oam_prev = oam_n;
+    oam_n = 0;
+    REG_BGHOFS(0) = -shake_x & 0x1FF;
+    REG_BGHOFS(1) = -shake_x & 0x1FF;
+    REG_BGHOFS(3) = -shake_x & 0x1FF;
+    REG_BGVOFS(0) = -shake_y & 0x1FF;
+    REG_BGVOFS(1) = -shake_y & 0x1FF;
+    REG_BGVOFS(3) = -shake_y & 0x1FF;
+    REG_BGHOFS(2) = (back_scroll >> 3) - shake_x;
+    REG_BGVOFS(2) = (back_scroll >> 4) - shake_y;
+    sfx_update();
+    u16 now = ~REG_KEYINPUT & 0x3FF;
+    pressed = now & ~keys;
+    keys = now;
+    frame++;
+    back_scroll++;
+}
+
+/* Screen brightness: 0 = normal .. 16 = black. */
+static void set_fade(int level16) {
+    REG_BLDCNT = level16 ? 0x00FF : 0;
+    REG_BLDY = level16;
+}
+
+static void fade_out(void) { for (int i = 0; i <= 16; i += 2) { set_fade(i); vsync(); } }
+static void fade_in(void) { for (int i = 16; i >= 0; i -= 2) { set_fade(i); vsync(); } }
+
+static void print(int x, int y, int pal, const char *s) {
+    volatile u16 *m = SCREENBLOCK(SB_TEXT) + y * 32 + x;
+    while (*s) *m++ = (*s++ - 32) | pal << 12;
+}
+
+static void print_centered(int y, int pal, const char *s) {
+    int n = 0;
+    while (s[n]) n++;
+    print((30 - n) / 2, y, pal, s);
+}
+
+static void print_num(int x, int y, int pal, u32 v, int digits) {
+    volatile u16 *m = SCREENBLOCK(SB_TEXT) + y * 32 + x;
+    static const u32 pow10[6] = { 1, 10, 100, 1000, 10000, 100000 };
+    for (int i = 0; i < digits; i++) {            /* by subtraction: no division */
+        u32 p = pow10[digits - 1 - i];
+        int d = 0;
+        while (v >= p && d < 9) { v -= p; d++; }
+        m[i] = ('0' - 32 + d) | pal << 12;
+    }
+}
+
+static void clear_text(int x0, int y0, int x1, int y1) {
+    for (int y = y0; y <= y1; y++)
+        for (int x = x0; x <= x1; x++)
+            SCREENBLOCK(SB_TEXT)[y * 32 + x] = 0;
+}
+
+static void clear_row(int y) { clear_text(0, y, 29, y); }
+
+static void clear_map(int sb) {
+    for (int i = 0; i < 32 * 32; i++) SCREENBLOCK(sb)[i] = 0;
+}
+
+static void set_backdrop(int n) {
+    const u16 *tint = &gfx_level_tint[(n % 10) * 4];
+    for (int i = 0; i < 4; i++) PAL_BG[PAL_PATTERN * 16 + 1 + i] = tint[i];
+    PAL_BG[0] = tint[0];
+    int base = T_PATTERN + ((n + n / 10) % NUM_PATTERNS) * 16;
+    for (int y = 0; y < 32; y++)
+        for (int x = 0; x < 32; x++)
+            SCREENBLOCK(SB_BACK)[y * 32 + x] = (base + (y & 3) * 4 + (x & 3)) | PAL_PATTERN << 12;
+}
+
+#define DISPLAY (DISP_MODE0 | DISP_OBJ_1D | DISP_BG0 | DISP_BG1 | DISP_BG2 | DISP_BG3 | DISP_OBJ)
+
+static void video_init(void) {
+    REG_DISPCNT = DISP_BLANK;
+    for (int i = 0; i < NUM_BG_TILES * 8; i++) VRAM_BG_TILES[i] = gfx_bg_tiles[i];
+    for (int i = 0; i < NUM_OBJ_TILES * 8; i++) VRAM_OBJ_TILES[i] = gfx_obj_tiles[i];
+    for (int i = 0; i < 256; i++) { PAL_BG[i] = gfx_bg_pal[i]; PAL_OBJ[i] = gfx_obj_pal[i]; }
+    for (int i = 0; i < 128; i++) OAM[i * 4] = 0x0200;
+    clear_map(SB_TEXT); clear_map(SB_FIELD); clear_map(SB_BACK); clear_map(SB_OVER);
+    REG_BGCNT(0) = 0 | SB_TEXT << 8;
+    REG_BGCNT(1) = 2 | SB_FIELD << 8;
+    REG_BGCNT(2) = 3 | SB_BACK << 8;
+    REG_BGCNT(3) = 1 | SB_OVER << 8;
+    set_fade(16);
+    REG_DISPCNT = DISPLAY;
+}
+
+/* Colours that pulse: capsule outlines, explosive bricks, generator shields. */
+static void animate_palettes(void) {
+    int hi = (frame >> 3) & 1;
+    for (int i = 0; i < NUM_CAPSULE_PALS; i++)
+        PAL_OBJ[(OP_CAPSULE + i) * 16 + 1] = capsule_glow[hi * NUM_CAPSULE_PALS + i];
+    PAL_BG[PAL_TNT * 16 + 3] = (frame >> 4) & 1 ? TNT_COLOUR_B : TNT_COLOUR_A;
+    PAL_BG[PAL_SPECIAL * 16 + 12] = (frame >> 3) & 1 ? SHIELD_COLOUR_B : SHIELD_COLOUR_A;
+}
+
+/* The blackout mutator shows the field only through a window around a ball. */
+static void set_blackout(int on) {
+    REG_DISPCNT = DISPLAY | (on ? DISP_WIN0 : 0);
+    REG_WININ = 0x003F;
+    REG_WINOUT = 0x0031;          /* outside: text, sprites, blending */
+}
+
+static void move_blackout(int x, int y) {
+    int hw = SYN(S_NIGHT) ? 64 : 38, hh = SYN(S_NIGHT) ? 48 : 30;
+    if (flip) y = SCREEN_H - y;
+    int x0 = x - hw, x1 = x + hw, y0 = y - hh, y1 = y + hh;
+    if (x0 < 0) x0 = 0;
+    if (x1 > SCREEN_W) x1 = SCREEN_W;
+    if (y0 < 0) y0 = 0;
+    if (y1 > SCREEN_H) y1 = SCREEN_H;
+    if (x1 <= x0 || y1 <= y0) x0 = x1 = y0 = y1 = 0;
+    REG_WIN0H = x0 << 8 | x1;
+    REG_WIN0V = y0 << 8 | y1;
+}
+
+/* ------------------------------------------------------------------- saves */
+static void load_save(void) {
+    u32 v = 0, chk = 0;
+    for (int i = 0; i < 4; i++) { v |= (u32)SRAM[4 + i] << (8 * i); chk |= (u32)SRAM[8 + i] << (8 * i); }
+    if (SRAM[0] == 'G' && SRAM[1] == 'B' && SRAM[2] == 'N' && SRAM[3] == '2' && chk == (v ^ 0xA5C3F00D) && v < 1000000) {
+        hiscore = v;
+        opt_mutators = SRAM[12] != 0;
+    }
+}
+
+static void store_save(void) {
+    u32 chk = hiscore ^ 0xA5C3F00D;
+    SRAM[0] = 'G'; SRAM[1] = 'B'; SRAM[2] = 'N'; SRAM[3] = '2';
+    for (int i = 0; i < 4; i++) { SRAM[4 + i] = hiscore >> (8 * i); SRAM[8 + i] = chk >> (8 * i); }
+    SRAM[12] = opt_mutators;
+}
+
+/* --------------------------------------------------------------- particles */
+static void particle(int x, int y, int vx, int vy, int life, int colour) {
+    static int next;
+    Particle *p = &parts[next];
+    if (++next == MAX_PARTS) next = 0;
+    p->x = x << 8; p->y = y << 8; p->vx = vx; p->vy = vy; p->life = life; p->colour = colour;
+}
+
+static void burst(int x, int y, int colour, int count, int power) {
+    for (int i = 0; i < count; i++)
+        particle(x + rnd_range(9) - 4, y + rnd_range(5) - 2,
+                 rnd_range(power * 2 + 1) - power, rnd_range(power * 2 + 1) - power - power / 2,
+                 14 + rnd_range(14), colour);
+}
+
+HOT static void update_particles(void) {
+    for (int i = 0; i < MAX_PARTS; i++) {
+        Particle *p = &parts[i];
+        if (!p->life) continue;
+        p->life--;
+        p->x += p->vx; p->y += p->vy;
+        p->vy += 14;
+        int size = p->life > 14 ? 0 : (p->life > 6 ? 1 : 2);
+        sprite(p->x >> 8, p->y >> 8, O_PARTICLE + size * 15 + p->colour - 1, OP_PARTICLE, 0, 0, 0);
+    }
+}
+
+/* --------------------------------------------------------------------- hud */
+static int msg_row(void) { return flip ? 3 : 16; }
+
+static void message(const char *s, int pal) {
+    clear_row(msg_row());
+    print_centered(msg_row(), pal, s);
+    msg_timer = 70;
+}
+
+static void add_score(int points) {
+    if (fx[FX_DOUBLE]) points *= 2;
+    if (MUT(M_STAKES)) points *= 3;
+    if (SYN(S_OVERDRIVE)) points *= 3;
+    score += points;
+    if (score > 999999) score = 999999;
+    if (score > hiscore) { hiscore = score; new_best = 1; }
+}
+
+/* Lives (heart and count) and score, set into the top wall. */
+static void hud_update(void) {
+    if (shown_lives != lives) {
+        shown_lives = lives;
+        print(HUD_X, 0, PAL_BRICK + 0, "$");
+        print_num(HUD_X + 1, 0, PAL_TEXT, lives, 1);
+    }
+    if (shown_score != score) {
+        shown_score = score;
+        print_num(HUD_X + 3, 0, PAL_TEXT, score, 6);
+    }
+}
+
+/* ------------------------------------------------------------------ bricks */
+HOT static void draw_brick(int c, int r, int lit) {
+    int row = flip ? 18 - r : r + 1;
+    volatile u16 *m = SCREENBLOCK(SB_FIELD) + row * 32 + 1 + c * 2;
+    volatile u16 *o = SCREENBLOCK(SB_OVER) + row * 32 + 1 + c * 2;
+    int t = grid[r][c], tile, pal, over = 0;
+    if (!t || !built || (t == B_HIDDEN && !shown[r][c] && !reveal_all && !lit)) {
+        m[0] = m[1] = 0;
+        o[0] = o[1] = 0;
+        return;
+    }
+    switch (t) {
+    case B_SILVER: tile = hp[r][c] >= 2 ? T_SILVER : T_SILVER_1; pal = PAL_SILVER; break;
+    case B_STEEL: tile = hp[r][c] >= 3 ? T_STEEL : (hp[r][c] == 2 ? T_STEEL_1 : T_STEEL_2); pal = PAL_STEEL; break;
+    case B_GOLD: tile = T_GOLD; pal = PAL_GOLD; break;
+    case B_TNT: tile = T_TNT; pal = PAL_TNT; break;
+    case B_PORTAL_A: tile = T_PORTAL_A; pal = PAL_BRICK + 6; break;
+    case B_PORTAL_B: tile = T_PORTAL_B; pal = PAL_BRICK + 1; break;
+    case B_REGEN: tile = T_REGEN; pal = PAL_BRICK + 3; break;
+    case B_GEN: tile = T_GEN; pal = PAL_BRICK + 4; break;
+    case B_MIRROR_F: tile = T_MIRROR_F; pal = PAL_SILVER; break;
+    case B_MIRROR_B: tile = T_MIRROR_B; pal = PAL_SILVER; break;
+    case B_MAGNET: tile = T_MAGNET; pal = PAL_SPECIAL; break;
+    case B_HIDDEN: tile = T_HIDDEN; pal = PAL_SPECIAL; break;
+    default: tile = T_BRICK; pal = PAL_BRICK + t - 1; break;
+    }
+    if (shielded[r][c]) over = T_OVER_SHIELD;
+    else if (hp[r][c] > base_hp[t]) over = T_OVER_ARMOUR;
+    if (lit) pal = PAL_FLASH;
+    u16 attr = pal << 12 | (flip ? 0x0800 : 0);
+    m[0] = tile | attr;
+    m[1] = (tile + 1) | attr;
+    attr = PAL_SPECIAL << 12 | (flip ? 0x0800 : 0);
+    o[0] = over ? over | attr : 0;
+    o[1] = over ? (over + 1) | attr : 0;
+}
+
+static void flash_brick(int c, int r) {
+    static int next;
+    Cell *f = &flashes[next];
+    if (++next == MAX_FLASH) next = 0;
+    if (f->timer) draw_brick(f->c, f->r, 0);
+    f->c = c; f->r = r; f->timer = 4;
+    draw_brick(c, r, 1);
+}
+
+/* Rebuilds everything derived from the grid: magnets, hidden bricks, shields.
+ * It is not cheap, so changes only ask for it and it runs once a frame. */
+static int grid_dirty;
+static void grid_changed(void) { grid_dirty = 1; }
+
+HOT static void rebuild_grid(void) {
+    grid_dirty = 0;
+    num_magnets = num_hidden = 0;
+    for (int r = 0; r < ROWS; r++)
+        for (int c = 0; c < COLS; c++) shielded[r][c] = 0;
+    for (int r = 0; r < ROWS; r++)
+        for (int c = 0; c < COLS; c++) {
+            int t = grid[r][c];
+            if (t == B_MAGNET && num_magnets < MAX_MAGNETS) { magnets[num_magnets].c = c; magnets[num_magnets++].r = r; }
+            if (t == B_HIDDEN && num_hidden < MAX_HIDDEN) { hidden[num_hidden].c = c; hidden[num_hidden++].r = r; }
+            if (t != B_GEN) continue;
+            for (int rr = r - SHIELD_RANGE; rr <= r + SHIELD_RANGE; rr++)
+                for (int cc = c - SHIELD_RANGE; cc <= c + SHIELD_RANGE; cc++)
+                    if (rr >= 0 && rr < ROWS && cc >= 0 && cc < COLS && grid[rr][cc] &&
+                        grid[rr][cc] != B_GEN && !is_fixed(grid[rr][cc]))
+                        shielded[rr][cc] = 1;
+        }
+    if (built)
+        for (int r = 0; r < ROWS; r++)
+            for (int c = 0; c < COLS; c++) draw_brick(c, r, 0);
+}
+
+static void queue_boom(int c, int r, int delay) {
+    for (int i = 0; i < MAX_BOOMS; i++)
+        if (!booms[i].timer) { booms[i].c = c; booms[i].r = r; booms[i].timer = delay; return; }
+}
+
+static void drop_capsule(int x, int y) {
+    /* the longer since the last capsule, the likelier the next one */
+    int chance = 8 + drought * 2;
+    if (chance > 45) chance = 45;
+    if (MUT(M_DROPS2)) chance *= 2;
+    if (SYN(S_RUSH)) chance *= 3;
+    if (SYN(S_JACKPOT)) chance *= 5;
+    drought++;
+    if (rnd_range(100) >= chance) return;
+    Capsule *cp = 0;
+    for (int i = 0; i < MAX_CAPS; i++) if (!caps[i].active) { cp = &caps[i]; break; }
+    if (!cp) return;
+    drought = 0;
+    int bad_chance = 20 + level;
+    if (bad_chance > 45) bad_chance = 45;
+    if (MUT(M_STAKES)) bad_chance += 25;
+    int bad = rnd_range(100) < bad_chance;
+    int first = bad ? NUM_GOOD_CAPSULES : 0;
+    int last = bad ? NUM_CAPSULES : NUM_GOOD_CAPSULES;
+    if (bad && level < 3) last--;                 /* no death capsule in the early stages */
+    int total = 0;
+    for (int i = first; i < last; i++) total += cap_weight[i];
+    int pick = rnd_range(total), type = first;
+    while (type < last - 1 && pick >= cap_weight[type]) pick -= cap_weight[type++];
+    cp->active = 1; cp->type = type; cp->x = x - 8; cp->y = (y - 4) << 8;
+}
+
+static void resize_paddle(int w);
+
+/* Returns 1 if the brick was destroyed. power 99 destroys anything breakable. */
+static int hit_brick(int c, int r, int power) {
+    int t = grid[r][c];
+    if (!t) return 0;
+    int x = brick_x(c), y = brick_y(r);
+    if (is_fixed(t) || shielded[r][c]) {
+        flash_brick(c, r);
+        if (power < 99) sfx_play(t == B_MIRROR_F || t == B_MIRROR_B ? SFX_MIRROR : (shielded[r][c] ? SFX_SHIELDED : SFX_GOLD), 0);
+        return 0;
+    }
+    if (power < hp[r][c]) {
+        hp[r][c] -= power;
+        flash_brick(c, r);
+        sfx_play(SFX_HARD, 0);
+        burst(x, y, 8, 3, 180);
+        add_score(5);
+        return 0;
+    }
+    grid[r][c] = 0;
+    bricks_left--;
+    if (MUT(M_REGROW)) respawn[r][c] = 1200;
+    draw_brick(c, r, 0);
+    burst(x, y, brick_dust[t], 5, 220);
+    int mult = 1 + combo / 4;
+    add_score(brick_value[t] * (mult > 8 ? 8 : mult));
+    sfx_play(SFX_BRICK, combo);
+    if (combo < 250) combo++;
+    if (combo == 10 || combo == 20 || combo == 30) {
+        message(combo == 10 ? "COMBO X10" : (combo == 20 ? "COMBO X20" : "COMBO X30"), PAL_BRICK + 2);
+        sfx_play(SFX_COMBO, combo / 5);
+    }
+    if (MUT(M_ELASTIC)) resize_paddle(pad_w + 2);
+    if (t == B_STEEL || t == B_GEN) hitstop = 2;
+    if (t == B_GEN) {
+        sfx_play(SFX_GEN_DOWN, 0);
+        burst(x, y, 14, 10, 360);
+        flash = 3;
+    }
+    if (t == B_GEN || t == B_MAGNET || t == B_HIDDEN) grid_changed();
+    if (t == B_TNT || (MUT(M_VOLATILE) && rnd_range(100) < (SYN(S_FIRESTORM) ? 35 : 12))) queue_boom(c, r, 4);
+    else drop_capsule(x, y);
+    if (!bricks_left && !finale) {            /* the last brick goes out with a bang */
+        finale = 50;
+        hitstop = 3;
+        flash = 6;
+        if (shake < 6) shake = 6;
+        burst(x, y, 11, 10, 460);
+        burst(x, y, 13, 8, 340);
+    }
+    return 1;
+}
+
+static void explode(int c, int r) {
+    int x = brick_x(c), y = brick_y(r);
+    burst(x, y, 12, 8, 420);
+    burst(x, y, 13, 6, 300);
+    burst(x, y, 11, 3, 200);
+    sfx_play(SFX_EXPLODE, 0);
+    if (shake < 8) shake = 8;
+    hitstop = 2;
+    if (flash < 2) flash = 2;
+    for (int dr = -1; dr <= 1; dr++)
+        for (int dc = -1; dc <= 1; dc++) {
+            int nc = c + dc, nr = r + dr;
+            if ((dc || dr) && nc >= 0 && nc < COLS && nr >= 0 && nr < ROWS) hit_brick(nc, nr, 99);
+        }
+}
+
+/* Whether no ball overlaps a cell: bricks may only appear in free cells. */
+static int cell_free(int c, int r) {
+    int x = brick_x(c), y = brick_y(r);
+    for (int i = 0; i < MAX_BALLS; i++)
+        if (balls[i].active && iabs((balls[i].x >> 8) - x) < 8 + BALL_R + 2 && iabs((balls[i].y >> 8) - y) < 4 + BALL_R + 2)
+            return 0;
+    return 1;
+}
+
+static void restore_brick(int c, int r) {
+    int t = orig[r][c];
+    grid[r][c] = t;
+    hp[r][c] = MUT(M_FRAGILE) ? 1 : base_hp[t] + (MUT(M_ARMOUR) ? 1 : 0);
+    respawn[r][c] = 0;
+    bricks_left++;
+    burst(brick_x(c), brick_y(r), 4, 4, 160);
+    sfx_play(SFX_REGEN, 0);
+    grid_changed();
+}
+
+/* Every regenerator block regrows one broken neighbour at a time. */
+static void regenerators_tick(void) {
+    for (int r = 0; r < ROWS; r++)
+        for (int c = 0; c < COLS; c++) {
+            if (grid[r][c] != B_REGEN) continue;
+            int start = rnd_range(15);
+            for (int k = 0; k < 15; k++) {
+                int n = (start + k) % 15, rr = r + n / 5 - 1, cc = c + n % 5 - 2;
+                if (rr < 0 || rr >= ROWS || cc < 0 || cc >= COLS || grid[rr][cc]) continue;
+                int t = orig[rr][cc];
+                if (!t || is_fixed(t) || t == B_REGEN || !cell_free(cc, rr)) continue;
+                restore_brick(cc, rr);
+                break;
+            }
+        }
+}
+
+/* Regrowth mutator: every broken brick comes back 20 seconds later. */
+static void regrowth_tick(void) {
+    for (int r = 0; r < ROWS; r++)
+        for (int c = 0; c < COLS; c++) {
+            if (!respawn[r][c]) continue;
+            if (respawn[r][c] > 4) { respawn[r][c] -= 4; continue; }
+            if (!grid[r][c] && cell_free(c, r)) restore_brick(c, r);
+            else if (grid[r][c]) respawn[r][c] = 0;
+        }
+}
+
+/* Moving mutator: rows slide sideways one brick at a time and wrap around.
+ * A row only moves while no ball is level with it, so nothing gets swallowed. */
+static void moving_tick(void) {
+    int moved = 0;
+    u32 busy = 0;                 /* rows that have a ball level with them */
+    for (int i = 0; i < MAX_BALLS; i++) {
+        if (!balls[i].active) continue;
+        int y = (balls[i].y >> 8) - FIELD_T;
+        for (int r = (y - BALL_R - 3) >> 3; r <= (y + BALL_R + 3) >> 3; r++)
+            if (r >= 0 && r < ROWS) busy |= 1u << r;
+    }
+    for (int r = 0; r < ROWS; r++) {
+        if (row_timer[r]) { row_timer[r]--; continue; }
+        int any = 0;
+        if (busy >> r & 1) continue;
+        row_timer[r] = 110;
+        for (int c = 0; c < COLS; c++) any |= grid[r][c];
+        if (!any) continue;
+        int dir = r & 1 ? 1 : -1;
+        u8 g[COLS], h[COLS], o[COLS], s[COLS];
+        u16 rs[COLS];
+        for (int c = 0; c < COLS; c++) {
+            int d = c + dir;
+            if (d < 0) d = COLS - 1;
+            if (d >= COLS) d = 0;
+            g[d] = grid[r][c]; h[d] = hp[r][c]; o[d] = orig[r][c]; s[d] = shown[r][c]; rs[d] = respawn[r][c];
+        }
+        for (int c = 0; c < COLS; c++) {
+            grid[r][c] = g[c]; hp[r][c] = h[c]; orig[r][c] = o[c]; shown[r][c] = s[c]; respawn[r][c] = rs[c];
+        }
+        moved = 1;
+    }
+    if (moved) grid_changed();
+}
+
+/* Hidden bricks fade in while a ball is near. */
+HOT static void hidden_tick(void) {
+    for (int i = 0; i < num_hidden; i++) {
+        int c = hidden[i].c, r = hidden[i].r, x = brick_x(c), y = brick_y(r), near = 0, seen = 0;
+        for (int b = 0; b < MAX_BALLS && !near && seen < 12; b++) {
+            if (!balls[b].active) continue;
+            seen++;
+            if (iabs((balls[b].x >> 8) - x) < 36 && iabs((balls[b].y >> 8) - y) < 26) near = 1;
+        }
+        if (near != shown[r][c]) { shown[r][c] = near; draw_brick(c, r, 0); }
+    }
+}
+
+static void update_bricks(void) {
+    for (int i = 0; i < MAX_BOOMS; i++)
+        if (booms[i].timer && !--booms[i].timer) explode(booms[i].c, booms[i].r);
+    for (int i = 0; i < MAX_FLASH; i++)
+        if (flashes[i].timer && !--flashes[i].timer) draw_brick(flashes[i].c, flashes[i].r, 0);
+}
+
+/* The brick covering a pixel as row << 4 | column, or -1. */
+HOT static int cell_at(int x, int y) {
+    if (x < FIELD_L || x >= FIELD_R || y < FIELD_T || y >= FIELD_T + ROWS * 8) return -1;
+    int c = (x - FIELD_L) >> 4, r = (y - FIELD_T) >> 3;
+    return grid[r][c] ? r << 4 | c : -1;
+}
+
+/* ------------------------------------------------------------------ shield */
+static void draw_shield(void) {
+    volatile u16 *m = SCREENBLOCK(SB_FIELD) + (flip ? 0 : 19) * 32 + 1;
+    u16 t = shield ? (T_SHIELD + ((frame >> 3) & 1)) | (PAL_BRICK + 4) << 12 | (flip ? 0x0800 : 0) : 0;
+    int n = flip ? HUD_X - 2 : FIELD_TILES;       /* leave the score window alone */
+    for (int i = 0; i < n; i++) m[i] = t;
+}
+
+/* ------------------------------------------------------------------- balls */
+/* Both keep the direction a unit vector that is never close to horizontal:
+ * norm_dx trusts dx and rebuilds dy, norm_dy does the reverse. */
+static void norm_dx(Ball *b) {
+    if (b->dx > 236) b->dx = 236;
+    if (b->dx < -236) b->dx = -236;
+    int dy = isqrt(65536 - b->dx * b->dx);
+    b->dy = b->dy > 0 ? dy : -dy;
+}
+
+static void norm_dy(Ball *b) {
+    int dy = b->dy;
+    if (dy > -99 && dy < 99) dy = 99;             /* a rising ball tips over and falls */
+    if (dy > 250) dy = 250;
+    if (dy < -250) dy = -250;
+    int dx = isqrt(65536 - dy * dy);
+    b->dy = dy;
+    b->dx = b->dx < 0 ? -dx : dx;
+}
+
+static int paddle_left(int which) {
+    int x = pad_x >> 8;
+    return which ? FIELD_L + FIELD_R - x - pad_w : x;
+}
+
+static void aim_from_paddle(Ball *b, int offset) {
+    int i = offset * 16 / (pad_w / 2);
+    if (i < -16) i = -16;
+    if (i > 16) i = 16;
+    b->dx = paddle_dx[i + 16];
+    b->dy = paddle_dy[i + 16];
+}
+
+static void serve(void) {
+    for (int i = 0; i < MAX_BALLS; i++) balls[i].active = 0;
+    Ball *b = &balls[0];
+    b->active = b->stuck = 1;
+    b->stick_off = rnd_range(9) - 4;
+    b->bounces = b->squash = b->warp = b->pad = 0;
+    ball_speed = base_speed;
+    serving = 1;
+    combo = 0;
+    nballs = 1;
+}
+
+/* A copy of a ball, heading off about 25 degrees to one side. */
+static Ball *clone_ball(const Ball *src, int side) {
+    if (nballs >= MAX_BALLS) return 0;
+    for (int j = 0; j < MAX_BALLS; j++) {
+        if (balls[j].active) continue;
+        Ball *b = &balls[j];
+        int s = side ? 108 : -108;
+        *b = *src;
+        b->stuck = 0;
+        b->dx = (src->dx * 232 - src->dy * s) >> 8;
+        b->dy = (src->dx * s + src->dy * 232) >> 8;
+        if (b->dy == 0) b->dy = -1;
+        norm_dx(b);
+        nballs++;
+        return b;
+    }
+    return 0;
+}
+
+static void split_balls(void) {
+    u8 was[MAX_BALLS];
+    for (int i = 0; i < MAX_BALLS; i++) was[i] = balls[i].active;
+    for (int i = 0; i < MAX_BALLS; i++) {
+        if (!was[i]) continue;
+        Ball *src = &balls[i];
+        if (src->stuck) { src->dx = 0; src->dy = -256; }
+        for (int k = 0; k < 2; k++) {
+            Ball *b = clone_ball(src, k);
+            if (!b) return;
+            if (src->stuck) { b->dy = -1; norm_dx(b); }
+        }
+    }
+}
+
+/* A ball that only ever sees walls and gold is caught in a loop: nudge it. */
+static void count_bounce(Ball *b) {
+    if (MUT(M_ERRATIC)) {
+        b->dx += rnd_range(81) - 40;
+        norm_dx(b);
+    }
+    if (++b->bounces > 24) {
+        b->bounces = 0;
+        b->dx += rnd() & 1 ? 56 : -56;
+        norm_dx(b);
+    }
+}
+
+static void wall_bounce(Ball *b) {
+    sfx_play(SFX_WALL, 0);
+    count_bounce(b);
+}
+
+/* What a ball finds at a pixel: a brick index or -1. Portals are open to a
+ * ball that has just come out of one. */
+HOT static int probe(const Ball *b, int x, int y) {
+    int cell = cell_at(x, y);
+    if (cell >= 0 && b->warp) {
+        int t = grid[cell >> 4][cell & 15];
+        if (t == B_PORTAL_A || t == B_PORTAL_B) return -1;
+    }
+    return cell;
+}
+
+static int teleport(Ball *b, int c, int r) {
+    int t = grid[r][c];
+    int pc = c, pr = r;
+    for (int k = 1; k < ROWS * COLS; k++) {       /* the next one of its kind, in reading order */
+        if (++pc == COLS) { pc = 0; if (++pr == ROWS) pr = 0; }
+        if (grid[pr][pc] != t) continue;
+        burst(b->x >> 8, b->y >> 8, brick_dust[t], 5, 200);
+        b->x = brick_x(pc) << 8;
+        b->y = brick_y(pr) << 8;
+        b->warp = 16;
+        burst(brick_x(pc), brick_y(pr), brick_dust[t], 6, 260);
+        sfx_play(SFX_PORTAL, 0);
+        return 1;
+    }
+    return 0;
+}
+
+enum { PASS, BOUNCE, WARPED, TURNED };
+
+/* The ball, moving by v along an axis (0 = x), has touched brick `cell`. */
+static int touch(Ball *b, int cell, int axis, int v) {
+    int c = cell & 15, r = cell >> 4, t = grid[r][c];
+    if (t == B_PORTAL_A || t == B_PORTAL_B) {
+        if (teleport(b, c, r)) return WARPED;
+        flash_brick(c, r);
+        count_bounce(b);
+        return BOUNCE;
+    }
+    if (t == B_MIRROR_F || t == B_MIRROR_B) {
+        /* "/" swaps and negates the direction's parts, "\" just swaps them */
+        int ndx = t == B_MIRROR_F ? -b->dy : b->dy, ndy = t == B_MIRROR_F ? -b->dx : b->dx;
+        int lead = axis ? ndy : ndx;
+        flash_brick(c, r);
+        sfx_play(SFX_MIRROR, 0);
+        count_bounce(b);
+        if (v > 0 ? lead >= 0 : lead <= 0) return BOUNCE;     /* would carry on into the mirror */
+        b->dx = ndx; b->dy = ndy;
+        norm_dx(b);
+        return TURNED;
+    }
+    if (t != B_GOLD && !shielded[r][c]) {
+        if (fx[FX_BREAKER]) { hit_brick(c, r, 99); return PASS; }
+        if (fx[FX_BLAST]) { hit_brick(c, r, 99); queue_boom(c, r, 1); b->bounces = 0; return BOUNCE; }
+        if (fx[FX_DIVIDER]) split_req = 1;
+    }
+    if (hit_brick(c, r, 1)) b->bounces = 0;
+    else count_bounce(b);
+    return BOUNCE;
+}
+
+HOT static void step_ball(Ball *b, int vx, int vy) {
+    int open = MUT(M_NOWALLS);
+
+    /* horizontal move */
+    s32 nx = b->x + vx;
+    int px = nx >> 8, py = b->y >> 8;
+    if (!open && px - BALL_R < FIELD_L) { nx = (FIELD_L + BALL_R) << 8; b->dx = iabs(b->dx); b->squash = 0x84; wall_bounce(b); }
+    else if (!open && px + BALL_R > FIELD_R) { nx = (FIELD_R - BALL_R) << 8; b->dx = -iabs(b->dx); b->squash = 0x84; wall_bounce(b); }
+    else {
+        int ex = vx > 0 ? px + BALL_R - 1 : px - BALL_R;
+        int cell = probe(b, ex, py);
+        if (cell < 0) cell = probe(b, ex, py - BALL_R);
+        if (cell < 0) cell = probe(b, ex, py + BALL_R - 1);
+        if (cell >= 0) {
+            int res = touch(b, cell, 0, vx);
+            if (res == WARPED) return;
+            if (res != PASS) { nx = b->x; b->squash = 0x84; }
+            if (res == BOUNCE) b->dx = -b->dx;
+        }
+        if (open) {                               /* out of one side, in from the other */
+            if (nx < -(BALL_R << 8)) nx += (SCREEN_W + 2 * BALL_R) << 8;
+            else if (nx > (SCREEN_W + BALL_R) << 8) nx -= (SCREEN_W + 2 * BALL_R) << 8;
+        }
+    }
+    b->x = nx;
+
+    /* vertical move */
+    s32 ny = b->y + vy;
+    px = b->x >> 8; py = ny >> 8;
+    if (!open && py - BALL_R < FIELD_T) { ny = (FIELD_T + BALL_R) << 8; b->dy = iabs(b->dy); b->squash = 4; wall_bounce(b); }
+    else {
+        int ey = vy > 0 ? py + BALL_R - 1 : py - BALL_R;
+        int cell = probe(b, px, ey);
+        if (cell < 0) cell = probe(b, px - BALL_R, ey);
+        if (cell < 0) cell = probe(b, px + BALL_R - 1, ey);
+        if (cell >= 0) {
+            int res = touch(b, cell, 1, vy);
+            if (res == WARPED) return;
+            if (res != PASS) { ny = b->y; b->squash = 4; }
+            if (res == BOUNCE) b->dy = -b->dy;
+        }
+        if (open && ny < -(BALL_R << 8)) ny = (SCREEN_H + BALL_R) << 8;   /* out of the top, in from below */
+    }
+    b->y = ny;
+    py = ny >> 8;
+
+    if (b->dy > 0 && py + BALL_R >= PADDLE_Y && py + BALL_R <= PADDLE_Y + 7) {
+        for (int which = 0; which < (fx[FX_TWIN] ? 2 : 1); which++) {
+            int left = paddle_left(which), right = left + pad_w;
+            if (px + BALL_R <= left || px - BALL_R >= right) continue;
+            int offset = px - (left + right) / 2;
+            b->y = (PADDLE_Y - BALL_R) << 8;
+            aim_from_paddle(b, offset);
+            b->bounces = 0;
+            b->squash = 5;
+            combo = 0;
+            pad_bump = 5;
+            if (ball_speed < base_speed + 150) ball_speed += 6;
+            if (MUT(M_ELASTIC)) resize_paddle(pad_w - 4);
+            if (fx[FX_CATCH]) {
+                int half = pad_w / 2 - 2;
+                b->stuck = 1;
+                b->pad = which;
+                b->stick_off = offset < -half ? -half : (offset > half ? half : offset);
+                catch_timer = 150;
+                sfx_play(SFX_CATCH, 0);
+            } else {
+                sfx_play(SFX_PADDLE, 0);
+            }
+            burst(px, PADDLE_Y, 14, 2, 120);
+            return;
+        }
+    }
+    if (shield && b->dy > 0 && py + BALL_R >= SHIELD_Y) {
+        b->y = (SHIELD_Y - BALL_R) << 8;
+        b->dy = -b->dy;
+        b->squash = 5;
+        shield = 0;
+        void_timer = 480;
+        draw_shield();
+        sfx_play(SFX_SHIELD, 0);
+        burst(px, SHIELD_Y, 14, 10, 260);
+    } else if (b->dy > 0 && py - BALL_R >= SCREEN_H) {
+        b->active = 0;
+    }
+}
+
+static void launch(Ball *b) {
+    b->stuck = 0;
+    aim_from_paddle(b, b->stick_off);
+    sfx_play(SFX_LAUNCH, 0);
+    if (serving && MUT(M_TRIPLE)) {
+        clone_ball(b, 0);
+        clone_ball(b, 1);
+        if (SYN(S_ALLIN)) {                       /* two more, wider still */
+            Ball *l = clone_ball(b, 0), *r = clone_ball(b, 1);
+            if (l) { l->dx -= 70; norm_dx(l); }
+            if (r) { r->dx += 70; norm_dx(r); }
+        }
+    }
+}
+
+/* Gravity ball: the first few balls lean towards their nearest brick. */
+HOT static void gravity_steer(void) {
+    int done = 0;
+    for (int i = 0; i < MAX_BALLS && done < 4; i++) {
+        Ball *b = &balls[i];
+        if (!b->active || b->stuck) continue;
+        done++;
+        int px = b->x >> 8, py = b->y >> 8, best = 1 << 30, tx = px;
+        for (int r = 0; r < ROWS; r++)
+            for (int c = 0; c < COLS; c++) {
+                if (!grid[r][c] || is_fixed(grid[r][c])) continue;
+                int d = iabs(brick_x(c) - px) + iabs(brick_y(r) - py) * 2;
+                if (d < best) { best = d; tx = brick_x(c); }
+            }
+        if (iabs(tx - px) > 6) {
+            b->dx += tx > px ? 26 : -26;
+            norm_dx(b);
+        }
+    }
+}
+
+HOT static void update_balls(void) {
+    int pal = OP_BALL + (fx[FX_BREAKER] ? 1 : (fx[FX_BLAST] ? 2 : 0));
+    int bend_tick = !(frame & 3), trail = fx[FX_BREAKER] || fx[FX_BLAST];
+    if (catch_timer) catch_timer--;
+    if (fx[FX_GRAVITY] && !(frame & 7)) gravity_steer();
+    nballs = 0;
+    for (int i = 0; i < MAX_BALLS; i++) nballs += balls[i].active;
+    for (int i = 0; i < MAX_BALLS; i++) {
+        Ball *b = &balls[i];
+        if (!b->active) continue;
+        if (b->warp) b->warp--;
+        if (b->squash & 0x7F) b->squash--;
+        if (b->stuck) {
+            if (b->pad && !fx[FX_TWIN]) b->pad = 0;
+            b->x = (paddle_left(b->pad) + pad_w / 2 + b->stick_off) << 8;
+            b->y = (PADDLE_Y - BALL_R) << 8;
+            if ((pressed & KEY_A) || (!serving && !catch_timer)) { launch(b); serving = 0; }
+        } else {
+            if (bend_tick) {
+                int px = b->x >> 8, py = b->y >> 8, bent = 0;
+                if (MUT(M_WIND)) { b->dx += wind * 9; bent = 1; }
+                for (int m = 0; m < num_magnets; m++) {
+                    int ddx = brick_x(magnets[m].c) - px, ddy = brick_y(magnets[m].r) - py;
+                    if (iabs(ddx) < 48 && iabs(ddy) < 36 && iabs(ddx) > 4) { b->dx += ddx > 0 ? 14 : -14; bent = 1; }
+                }
+                if (bent) norm_dx(b);
+                if (MUT(M_HEAVY)) { b->dy += 7; norm_dy(b); }
+            }
+            /* fast balls move in two half steps so they cannot skip a brick; the
+             * velocity is re-read each step because a bounce changes it */
+            int steps = ball_speed > 512 ? 2 : 1, shift = steps == 2 ? 9 : 8;
+            for (int s = 0; s < steps && b->active && !b->stuck; s++) {
+                step_ball(b, (b->dx * ball_speed) >> shift, (b->dy * ball_speed) >> shift);
+                if (split_req) {
+                    split_req = 0;
+                    if (clone_ball(b, rnd() & 1)) sfx_play(SFX_SPLIT, 0);
+                }
+            }
+            if (!b->active) continue;
+            if (trail && !(frame & 1) && i < 8)
+                particle((b->x >> 8) - 1, (b->y >> 8) - 1, 0, -20, 9, fx[FX_BREAKER] ? 12 + (frame >> 1 & 1) : 7);
+        }
+        int px = b->x >> 8, py = b->y >> 8;
+        if (fx[FX_GHOST] && !b->stuck && py < 116 && (frame + i * 7) % 28 >= 7) continue;
+        int tile = O_BALL;
+        if (b->squash & 0x7F) tile += b->squash & 0x80 ? 2 : 1;
+        sprite(px - 4, py - 4, tile, pal, 0, 0, 0);
+    }
+}
+
+static Ball *first_ball(void) {
+    for (int i = 0; i < MAX_BALLS; i++) if (balls[i].active) return &balls[i];
+    return 0;
+}
+
+/* Trajectory mutator: a dotted line showing where the first ball is heading. */
+static void draw_trajectory(void) {
+    Ball *b = first_ball();
+    if (!b) return;
+    Ball aim = *b;
+    if (b->stuck) aim_from_paddle(&aim, b->stick_off);
+    int x = aim.x, y = aim.y, dx = aim.dx * 7, dy = aim.dy * 7;
+    for (int i = 0; i < 12; i++) {
+        x += dx; y += dy;
+        int px = x >> 8, py = y >> 8;
+        if (MUT(M_NOWALLS)) {
+            if (px < 0 || px >= SCREEN_W || py < 0) return;
+        } else {
+            if (px < FIELD_L + BALL_R) { x = (FIELD_L + BALL_R) << 8; dx = -dx; }
+            if (px > FIELD_R - BALL_R) { x = (FIELD_R - BALL_R) << 8; dx = -dx; }
+            if (py < FIELD_T + BALL_R) { y = (FIELD_T + BALL_R) << 8; dy = -dy; }
+        }
+        px = x >> 8; py = y >> 8;
+        if (py > PADDLE_Y - 2 || cell_at(px, py) >= 0) return;
+        sprite(px, py, O_PARTICLE + 2 * 15 + 10, OP_PARTICLE, 0, 0, 0);
+    }
+}
+
+/* ------------------------------------------------------- paddle and capsules */
+static void resize_paddle(int w) {
+    if (w < PAD_MIN) w = PAD_MIN;
+    if (w > PAD_MAX) w = PAD_MAX;
+    int x = (pad_x >> 8) + pad_w / 2 - w / 2;
+    pad_w = w;
+    if (x < FIELD_L) x = FIELD_L;
+    if (x > FIELD_R - w) x = FIELD_R - w;
+    pad_x = x << 8;
+}
+
+static void clear_effects(void) {
+    for (int i = 0; i < FX_COUNT; i++) fx[i] = 0;
+    for (int i = 0; i < MAX_CAPS; i++) caps[i].active = 0;
+    for (int i = 0; i < MAX_SHOTS; i++) shots[i].active = 0;
+    if (shield) { shield = 0; draw_shield(); }
+    catch_timer = 0;
+}
+
+static void lose_life(void) {
+    int centre = (pad_x >> 8) + pad_w / 2;
+    for (int i = 0; i < MAX_BALLS; i++) balls[i].active = 0;
+    clear_effects();
+    burst(centre, PADDLE_Y + 3, 14, 14, 420);
+    burst(centre, PADDLE_Y + 3, 11, 10, 300);
+    burst(centre, PADDLE_Y + 3, 15, 8, 360);
+    sfx_play(SFX_LOST, 0);
+    shake = 14;
+    hitstop = 4;
+    flash = 4;
+    lives--;
+    state = ST_LOST;
+    state_timer = 80;
+}
+
+static void collect(int type) {
+    if (type >= NUM_CAPSULES) return;
+    int good = type < NUM_GOOD_CAPSULES;
+    int sound = good ? SFX_GOOD : SFX_BAD;
+    if (good) add_score(50);
+    switch (type) {
+    case CAP_EXPAND: resize_paddle(pad_w + 16); sound = SFX_EXPAND; break;
+    case CAP_SHRINK: resize_paddle(pad_w - 12); sound = SFX_SHRINK; break;
+    case CAP_MULTI: split_balls(); serving = 0; sound = SFX_MULTI; break;
+    case CAP_BREAKER: fx[FX_BREAKER] = fx_time[FX_BREAKER]; fx[FX_BLAST] = 0; sound = SFX_POWER; break;
+    case CAP_BLAST: fx[FX_BLAST] = fx_time[FX_BLAST]; fx[FX_BREAKER] = 0; sound = SFX_POWER; break;
+    case CAP_LASER: fx[FX_LASER] = fx_time[FX_LASER]; fx[FX_CATCH] = 0; break;
+    case CAP_CATCH: fx[FX_CATCH] = fx_time[FX_CATCH]; fx[FX_LASER] = 0; break;
+    case CAP_SLOW: ball_speed = base_speed * 3 / 4; break;
+    case CAP_FAST: ball_speed += 150; if (ball_speed > base_speed + 300) ball_speed = base_speed + 300; break;
+    case CAP_LIFE: if (lives < MAX_LIVES) lives++; sound = SFX_LIFE; break;
+    case CAP_SHIELD: shield = 1; draw_shield(); break;
+    case CAP_DOUBLE: fx[FX_DOUBLE] = fx_time[FX_DOUBLE]; break;
+    case CAP_DIVIDER: fx[FX_DIVIDER] = fx_time[FX_DIVIDER]; sound = SFX_POWER; break;
+    case CAP_GRAVITY: fx[FX_GRAVITY] = fx_time[FX_GRAVITY]; break;
+    case CAP_TWIN: fx[FX_TWIN] = fx_time[FX_TWIN]; sound = SFX_EXPAND; break;
+    case CAP_REVERSE: fx[FX_REVERSE] = fx_time[FX_REVERSE]; break;
+    case CAP_GHOST: fx[FX_GHOST] = fx_time[FX_GHOST]; break;
+    case CAP_ANCHOR: fx[FX_ANCHOR] = fx_time[FX_ANCHOR]; break;
+    case CAP_SKULL: message(cap_name[type], PAL_BRICK + 0); lose_life(); return;
+    }
+    sfx_play(sound, 0);
+    message(cap_name[type], PAL_BRICK + (good ? 3 : 0));
+}
+
+static void draw_paddle(int x, int pal) {
+    int y = PADDLE_Y + (pad_bump > 2 ? 2 : (pad_bump ? 1 : 0)), w = pad_w;
+    /* drawn front to back: caps and light first, then the middle, which is
+     * plain enough to overlap itself for any width */
+    sprite(x, y, O_PAD_CAP, pal, 0, 0, 0);
+    sprite(x + w - 8, y, O_PAD_CAP, pal, 0, 0, 1);
+    if (w >= 28) sprite(x + w / 2 - 4, y, O_PAD_LIGHT, pal, 0, 0, 0);
+    int pos = x + 8, rem = w - 16;
+    while (rem >= 32) { sprite(pos, y, O_PAD_MID, pal, 1, 1, 0); pos += 32; rem -= 32; }
+    if (rem >= 16) { sprite(pos, y, O_PAD_MID, pal, 1, 0, 0); pos += 16; rem -= 16; }
+    if (rem >= 8) { sprite(pos, y, O_PAD_MID, pal, 0, 0, 0); pos += 8; rem -= 8; }
+    if (rem > 0) sprite(x + w - 16, y, O_PAD_MID, pal, 0, 0, 0);
+}
+
+static void update_paddle(int control) {
+    if (pad_bump) pad_bump--;
+    if (control) {
+        int speed = (keys & (KEY_B | KEY_R)) ? 1300 : 800;
+        if (fx[FX_ANCHOR]) speed = 330;
+        int dir = (keys & KEY_RIGHT ? 1 : 0) - (keys & KEY_LEFT ? 1 : 0);
+        if (fx[FX_REVERSE]) dir = -dir;
+        if (MUT(M_INERTIA)) {                    /* the paddle has weight: it speeds up and coasts */
+            pad_v += dir * (speed / 9);
+            if (!dir) pad_v -= pad_v / 12;
+            if (pad_v > speed + 300) pad_v = speed + 300;
+            if (pad_v < -speed - 300) pad_v = -speed - 300;
+        } else {
+            pad_v = dir * speed;
+        }
+        pad_x += pad_v;
+        if (pad_x < FIELD_L << 8) { pad_x = FIELD_L << 8; pad_v = 0; }
+        if (pad_x > (FIELD_R - pad_w) << 8) { pad_x = (FIELD_R - pad_w) << 8; pad_v = 0; }
+    }
+    int pal = OP_PADDLE + (fx[FX_CATCH] ? 1 : (fx[FX_LASER] ? 2 : 0));
+    draw_paddle(pad_x >> 8, pal);
+    if (fx[FX_TWIN] && (fx[FX_TWIN] > 90 || (frame & 4))) draw_paddle(paddle_left(1), pal);
+}
+
+static void update_shots(void) {
+    int left = pad_x >> 8, right = left + pad_w;
+    if (shot_cooldown) shot_cooldown--;
+    if (fx[FX_LASER] && (keys & KEY_A) && !shot_cooldown) {
+        Shot *a = 0, *b = 0;
+        for (int i = 0; i < MAX_SHOTS; i++)
+            if (!shots[i].active) { if (!a) a = &shots[i]; else if (!b) b = &shots[i]; }
+        if (a && b) {
+            a->active = b->active = 1;
+            a->x = left + 4; b->x = right - 5;
+            a->y = b->y = PADDLE_Y - 6;
+            shot_cooldown = 14;
+            sfx_play(SFX_SHOT, 0);
+            if (shake < 3) shake = 3;             /* recoil */
+            pad_bump = 4;
+        }
+    }
+    for (int i = 0; i < MAX_SHOTS; i++) {
+        Shot *s = &shots[i];
+        if (!s->active) continue;
+        s->y -= 5;
+        int cell = cell_at(s->x, s->y);
+        if (cell < 0) cell = cell_at(s->x, s->y + 4);
+        if (cell >= 0) {
+            hit_brick(cell & 15, cell >> 4, SYN(S_ARMS) ? 2 : 1);
+            burst(s->x, s->y, 13, 2, 140);
+            s->active = 0;
+        } else if (s->y < FIELD_T) {
+            s->active = 0;
+        } else {
+            sprite(s->x - 3, s->y, O_SHOT, OP_SHOT, 0, 0, 0);
+        }
+    }
+}
+
+static void update_capsules(void) {
+    Ball *pull = fx[FX_GRAVITY] ? first_ball() : 0;
+    for (int i = 0; i < MAX_CAPS; i++) {
+        Capsule *cp = &caps[i];
+        if (!cp->active) continue;
+        cp->y += MUT(M_FRENZY) ? 460 : 230;
+        int y = cp->y >> 8, got = 0;
+        if (pull) {                               /* gravity ball: capsules come to the ball */
+            int bx = (pull->x >> 8) - 8, by = (pull->y >> 8) - 4;
+            cp->x += bx > cp->x ? 1 : (bx < cp->x ? -1 : 0);
+            if (by < y) cp->y -= 330;
+            if (iabs(bx - cp->x) < 10 && iabs(by - y) < 8) got = 1;
+        }
+        if (y + 7 >= PADDLE_Y && y <= PADDLE_Y + 7)
+            for (int which = 0; which < (fx[FX_TWIN] ? 2 : 1); which++) {
+                int left = paddle_left(which);
+                if (cp->x + 15 > left && cp->x + 1 < left + pad_w) got = 1;
+            }
+        if (got) {
+            cp->active = 0;
+            burst(cp->x + 8, y + 4, 11, 6, 240);
+            collect(cp->type);
+            if (state != ST_PLAY) return;
+            continue;
+        }
+        if (y >= SCREEN_H) { cp->active = 0; continue; }
+        if (!(frame & 7)) particle(cp->x + 4 + rnd_range(8), y, 0, -30, 8, 11);
+        if (MUT(M_CHAOS)) sprite(cp->x, y, O_MYSTERY, OP_MYSTERY, 1, 0, 0);
+        else sprite(cp->x, y, O_CAPSULE + cp->type * 2, capsule_pal[cp->type], 1, 0, 0);
+    }
+}
+
+/* ------------------------------------------------------------------ levels */
+static void draw_field_frame(void) {
+    volatile u16 *m = SCREENBLOCK(SB_FIELD);
+    int wall_row = flip ? 19 : 0, vf = flip ? 0x0800 : 0;
+    clear_map(SB_FIELD);
+    clear_map(SB_OVER);
+    if (!MUT(M_NOWALLS))
+        for (int y = 0; y < 20; y++) {
+            int top = y == wall_row;
+            u16 t = (top ? T_WALL_C : (y % 4 == 2 ? T_WALL_VJ : T_WALL_V)) | PAL_WALL << 12 | vf;
+            m[y * 32] = t;
+            m[y * 32 + 29] = t | 0x0400;
+            if (top)
+                for (int x = 1; x < 29; x++)
+                    m[y * 32 + x] = (x % 4 == 2 ? T_WALL_HJ : T_WALL_H) | PAL_WALL << 12 | vf;
+        }
+    for (int x = HUD_X - 1; x < 29; x++) m[x] = T_PANEL | PAL_TEXT << 12;     /* readout window */
+}
+
+static void roll_mutators(void) {
+    muts = syns = 0;
+    if (!opt_mutators) return;
+    muts = dbg_muts;
+    if (!muts && rnd_range(100) < 25) {                    /* now and then, deal a synergy pair on purpose */
+        int s = rnd_range(S_COUNT);
+        muts = 1u << synergy[s].a | 1u << synergy[s].b;
+    }
+    for (;;) {
+        int n = 0;
+        for (int i = 0; i < M_COUNT; i++) n += (muts >> i) & 1;
+        if (n >= 3) break;
+        int m = rnd_range(M_COUNT);
+        if ((m == M_ARMOUR && MUT(M_FRAGILE)) || (m == M_FRAGILE && MUT(M_ARMOUR))) continue;
+        muts |= 1u << m;
+    }
+    for (int i = 0; i < S_COUNT; i++)
+        if (MUT(synergy[i].a) && MUT(synergy[i].b)) syns |= 1u << i;
+}
+
+static void load_level(void) {
+    const u8 *src = &level_bricks[level * COLS * ROWS];
+    roll_mutators();
+    flip = MUT(M_FLIP) != 0;
+    bricks_left = 0;
+    built = 0;
+    reveal_all = 1;
+    for (int r = 0; r < ROWS; r++) {
+        row_timer[r] = 30 + r * 17 % 110;
+        for (int c = 0; c < COLS; c++) {
+            int t = *src++;
+            grid[r][c] = orig[r][c] = t;
+            hp[r][c] = MUT(M_FRAGILE) ? 1 : base_hp[t] + (MUT(M_ARMOUR) && !is_fixed(t) ? 1 : 0);
+            respawn[r][c] = 0;
+            shown[r][c] = 0;
+            if (t && !is_fixed(t)) bricks_left++;
+        }
+    }
+    for (int i = 0; i < MAX_BOOMS; i++) booms[i].timer = 0;
+    for (int i = 0; i < MAX_FLASH; i++) flashes[i].timer = 0;
+    for (int i = 0; i < MAX_PARTS; i++) parts[i].life = 0;
+    shield = 0;
+    clear_effects();
+    pad_w = SYN(S_MOMENTUM) ? PAD_MAX : PAD_START;
+    pad_x = (FIELD_L + (FIELD_R - FIELD_L - pad_w) / 2) << 8;
+    pad_v = pad_bump = 0;
+    base_speed = 470 + level * 5;
+    if (MUT(M_TURBO)) base_speed = base_speed * 13 / 10;
+    if (SYN(S_CALM)) base_speed = base_speed * 3 / 4;
+    if (SYN(S_LIVING)) { lives += 2; if (lives > MAX_LIVES) lives = MAX_LIVES; }
+    drought = 3;
+    shake = msg_timer = hitstop = flash = finale = slow = 0;
+    wind = rnd() & 1 ? 1 : -1;
+    rain_timer = 500;
+    wind_timer = 420;
+    regen_timer = 220;
+    void_timer = 60;
+    level_time = 0;
+
+    clear_map(SB_TEXT);
+    set_blackout(0);
+    draw_field_frame();
+    rebuild_grid();
+    set_backdrop(level);
+    shown_score = ~0u;
+    shown_lives = -1;
+    hud_update();
+    serve();
+    state = ST_CARD;
+    state_timer = 0;
+}
+
+/* -------------------------------------------------------------- game states */
+static void list_mutators(int y, int pal) {
+    for (int i = 0; i < M_COUNT; i++)
+        if (MUT(i)) print_centered(y++, pal, mut_name[i]);
+}
+
+static void pause_toggle(void) {
+    paused = !paused;
+    sfx_play(SFX_PAUSE, 0);
+    if (paused) {
+        REG_DISPCNT = DISPLAY;                    /* no blackout window while paused */
+        REG_BLDCNT = 0x00FE;                      /* darken everything but the text layer */
+        REG_BLDY = 10;
+        clear_text(0, 5, 29, 15);
+        print_centered(5, PAL_TEXT, "PAUSED");
+        print(11, 7, PAL_BRICK + 2, "STAGE");
+        print_num(17, 7, PAL_BRICK + 2, level + 1, 2);
+        list_mutators(9, PAL_SPECIAL);
+        print_centered(14, PAL_WALL, "SELECT: QUIT");
+    } else {
+        set_fade(0);
+        clear_text(0, 5, 29, 15);
+        if (MUT(M_BLACKOUT)) set_blackout(1);
+    }
+}
+
+static void draw_ball_on_paddle(void) {
+    Ball *b = &balls[0];
+    b->x = ((pad_x >> 8) + pad_w / 2 + b->stick_off) << 8;
+    b->y = (PADDLE_Y - BALL_R) << 8;
+    sprite((b->x >> 8) - 4, (b->y >> 8) - 4, O_BALL, OP_BALL, 0, 0, 0);
+}
+
+/* End-of-game summary: this run's score and the best score on record. */
+static void show_results(int y) {
+    print(9, y, PAL_BRICK + 4, "SCORE");
+    print_num(15, y, PAL_TEXT, score, 6);
+    print(9, y + 2, PAL_BRICK + 2, "BEST");
+    print_num(15, y + 2, PAL_TEXT, hiscore, 6);
+    if (new_best && score) print_centered(y + 4, PAL_BRICK + 3, "NEW BEST!");
+}
+
+/* Mutator effects that run all through a stage. */
+static void mutators_tick(void) {
+    level_time++;
+    if (MUT(M_MOVING)) moving_tick();
+    if (MUT(M_REGROW) && !(level_time & 3)) regrowth_tick();
+    if (!--regen_timer) { regen_timer = 220; regenerators_tick(); }
+    if (num_hidden && !(level_time & 3)) hidden_tick();
+    if (MUT(M_ARMED)) fx[FX_LASER] = fx_time[FX_LASER];
+    if (MUT(M_WIND)) {
+        if (!--wind_timer) {
+            wind_timer = 420;
+            wind = -wind;
+            message(wind > 0 ? "WIND >>>" : "<<< WIND", PAL_SPECIAL);
+        }
+        if (!(frame & 3)) particle(wind > 0 ? 0 : SCREEN_W - 2, 20 + rnd_range(120), wind * 900, -40, 26, 8);
+    }
+    if (MUT(M_RAIN) && !serving && !--rain_timer) {
+        rain_timer = 600;
+        Ball seed = { 0 };
+        seed.x = (FIELD_L + 20 + rnd_range(180)) << 8;
+        seed.y = (FIELD_T + BALL_R + 1) << 8;
+        seed.dy = 256;
+        seed.active = 1;
+        if (cell_at(seed.x >> 8, seed.y >> 8) < 0 && clone_ball(&seed, rnd() & 1))
+            burst(seed.x >> 8, seed.y >> 8, 14, 6, 220);
+    }
+    if (SYN(S_VOID) && !shield && !--void_timer) { shield = 1; draw_shield(); }
+}
+
+/* Slow motion while a ball closes in on the last brick. */
+static int near_last_brick(void) {
+    if (bricks_left != 1) return 0;
+    for (int r = 0; r < ROWS; r++)
+        for (int c = 0; c < COLS; c++) {
+            if (!grid[r][c] || is_fixed(grid[r][c])) continue;
+            for (int i = 0; i < MAX_BALLS; i++)
+                if (balls[i].active && !balls[i].stuck &&
+                    iabs((balls[i].x >> 8) - brick_x(c)) < 34 && iabs((balls[i].y >> 8) - brick_y(r)) < 26)
+                    return 1;
+            return 0;
+        }
+    return 0;
+}
+
+/* Runs one game from `start_level` until game over or the last stage is cleared. */
+static void play_game(int start_level) {
+    level = start_level;
+    lives = START_LIVES;
+    score = 0;
+    paused = new_best = 0;
+    for (int i = 0; i < 16; i++) PAL_BG[PAL_SPECIAL * 16 + i] = gfx_special_pal[i];
+    load_level();
+    fade_in();
+
+    for (;;) {
+        vsync();
+        pressed |= held_presses;
+        held_presses = 0;
+        if (state == ST_PLAY && (pressed & KEY_START)) pause_toggle();
+        if (paused) {
+            if (pressed & KEY_SELECT) { paused = 0; break; }
+            oam_n = oam_prev;      /* keep last frame's sprites */
+            continue;
+        }
+        /* hit stop and slow motion: hold the picture and skip the game, but
+         * remember any button pressed meanwhile */
+        if (hitstop || ((slow || finale) && (frame & 1))) {
+            if (hitstop) hitstop--;
+            held_presses = pressed;
+            oam_n = oam_prev;
+            continue;
+        }
+
+        animate_palettes();
+        if (shake) {
+            shake--;
+            int amp = shake > 6 ? 5 : 3;
+            shake_x = rnd_range(amp) - amp / 2;
+            shake_y = rnd_range(amp) - amp / 2;
+        } else {
+            shake_x = shake_y = 0;
+        }
+        if (state == ST_PLAY || state == ST_LOST) {
+            if (flash) { REG_BLDCNT = 0x00BF; REG_BLDY = flash * 2; flash--; }
+            else REG_BLDCNT = 0;
+        }
+        if (msg_timer && !--msg_timer) clear_row(msg_row());
+        if (grid_dirty) rebuild_grid();
+
+        switch (state) {
+        case ST_CARD: {
+            /* the stage title, and the mutators dealt for it one by one */
+            int t = state_timer++, n = 0;
+            if (t == 0) {
+                print(11, 3, PAL_TEXT, "STAGE");
+                print_num(17, 3, PAL_TEXT, level + 1, 2);
+                print_centered(5, PAL_BRICK + 2, level_names[level]);
+                sfx_play(SFX_START, 0);
+            }
+            if (muts) {
+                if (t == 40) print_centered(8, PAL_WALL, "MUTATORS");
+                for (int i = 0; i < M_COUNT; i++) {
+                    if (!MUT(i)) continue;
+                    if (t == 55 + n * 22) { print_centered(10 + n * 2, PAL_SPECIAL, mut_name[i]); sfx_play(SFX_CARD, n * 2); }
+                    n++;
+                }
+                for (int i = 0; i < S_COUNT; i++)
+                    if (SYN(i) && t == 130) {
+                        print(4, 16, PAL_BRICK + 3, synergy[i].name);
+                        print(17, 16, PAL_BRICK + 2, synergy[i].perk);
+                        sfx_play(SFX_SYNERGY, 0);
+                    }
+            }
+            if (t == (muts ? (syns ? 250 : 190) : 80) || (t > 20 && (pressed & (KEY_A | KEY_START)))) {
+                clear_text(0, 1, 29, 17);
+                state = ST_INTRO;
+                state_timer = 0;
+                built = 1;
+            }
+            update_paddle(1);
+            draw_ball_on_paddle();
+            break;
+        }
+        case ST_INTRO: {
+            /* bricks build in row by row */
+            int t = state_timer++;
+            if (t % 3 == 0 && t / 3 < ROWS) {
+                int r = t / 3, any = 0;
+                for (int c = 0; c < COLS; c++) { draw_brick(c, r, 0); any |= grid[r][c]; }
+                if (any) sfx_play(SFX_TICK, r);
+            }
+            if (t == ROWS * 3 + 24) {
+                reveal_all = 0;
+                for (int i = 0; i < num_hidden; i++) draw_brick(hidden[i].c, hidden[i].r, 0);
+                if (MUT(M_BLACKOUT)) set_blackout(1);
+                state = ST_PLAY;
+            }
+            update_paddle(1);
+            draw_ball_on_paddle();
+            break;
+        }
+        case ST_PLAY:
+            for (int i = 0; i < FX_COUNT; i++) if (fx[i]) fx[i]--;
+            if (shield && !(frame & 7)) draw_shield();
+            mutators_tick();
+            update_bricks();
+            update_balls();
+            update_shots();
+            update_capsules();
+            if (state != ST_PLAY) break;            /* a death capsule ended the round */
+            update_paddle(1);
+            if (MUT(M_TRAJECTORY)) draw_trajectory();
+            update_particles();
+            if (MUT(M_BLACKOUT)) {
+                Ball *b = first_ball();
+                if (b) move_blackout(b->x >> 8, b->y >> 8);
+            }
+            slow = near_last_brick();
+            if (finale) {
+                if (--finale) break;
+                for (int i = 0; i < MAX_BALLS; i++) balls[i].active = 0;
+                clear_effects();
+                set_blackout(0);
+                REG_BLDCNT = 0;
+                slow = 0;
+                for (int r = 0; r < ROWS; r++)          /* pop whatever is left standing */
+                    for (int c = 0; c < COLS; c++)
+                        if (grid[r][c]) {
+                            grid[r][c] = 0;
+                            draw_brick(c, r, 0);
+                            burst(brick_x(c), brick_y(r), 10, 4, 260);
+                        }
+                clear_row(msg_row());
+                msg_timer = 0;
+                int bonus = 500 + level * 20 + lives * 100;
+                add_score(bonus);
+                print_centered(8, PAL_BRICK + 3, "STAGE CLEAR!");
+                print(10, 10, PAL_TEXT, "BONUS");
+                print_num(16, 10, PAL_BRICK + 2, bonus, 4);
+                sfx_play(level + 1 < NUM_LEVELS ? SFX_CLEAR : SFX_WIN, 0);
+                state = ST_CLEAR;
+                state_timer = 170;
+            } else if (!first_ball()) {
+                lose_life();
+            }
+            break;
+        case ST_LOST:
+            update_bricks();
+            update_particles();
+            if (!--state_timer) {
+                REG_BLDCNT = 0;
+                if (lives == 0) {
+                    set_blackout(0);
+                    REG_BLDCNT = 0x00FE;      /* dim the field behind the text */
+                    REG_BLDY = 9;
+                    clear_text(0, 1, 29, 19);
+                    print_centered(6, PAL_BRICK + 0, "GAME OVER");
+                    print(11, 8, PAL_WALL, "STAGE");
+                    print_num(17, 8, PAL_WALL, level + 1, 2);
+                    show_results(10);
+                    sfx_play(SFX_GAMEOVER, 0);
+                    state = ST_GAMEOVER;
+                    state_timer = 360;
+                } else {
+                    resize_paddle(SYN(S_MOMENTUM) ? PAD_MAX : PAD_START);
+                    serve();
+                    state = ST_PLAY;
+                }
+            }
+            break;
+        case ST_CLEAR:
+            update_bricks();
+            update_paddle(1);
+            update_particles();
+            if (!(state_timer & 7))
+                burst(FIELD_L + 12 + rnd_range(200), 24 + rnd_range(70), 1 + rnd_range(7), 8, 380);
+            if (!--state_timer) {
+                if (level + 1 < NUM_LEVELS) {
+                    fade_out();
+                    level++;
+                    load_level();
+                    fade_in();
+                } else {
+                    clear_text(0, 1, 29, 19);
+                    print_centered(4, PAL_BRICK + 2, "CONGRATULATIONS!");
+                    print_centered(6, PAL_TEXT, "ALL STAGES CLEARED");
+                    show_results(9);
+                    state = ST_WIN;
+                    state_timer = 600;
+                }
+            }
+            break;
+        case ST_GAMEOVER:
+        case ST_WIN:
+            update_particles();
+            if (state == ST_WIN && !(state_timer & 7))
+                burst(FIELD_L + 12 + rnd_range(200), 24 + rnd_range(90), 1 + rnd_range(7), 8, 380);
+            if (state_timer) state_timer--;
+            break;
+        }
+        hud_update();
+        if ((state == ST_GAMEOVER || state == ST_WIN) &&
+            (!state_timer || (state_timer < (state == ST_WIN ? 480 : 300) && (pressed & (KEY_START | KEY_A)))))
+            break;
+    }
+
+    store_save();
+    fade_out();
+    sfx_stop_all();
+    set_blackout(0);
+    muts = syns = 0;
+    flip = shake = shake_x = shake_y = 0;
+}
+
+/* Title screen and its two-line menu. Returns the stage to start from. */
+static int title(int start_level) {
+    int row = 0, repeat = 0;
+    oam_n = 0;
+    clear_map(SB_TEXT);
+    clear_map(SB_FIELD);
+    clear_map(SB_OVER);
+    set_backdrop(7);
+    for (int i = 0; i < 16; i++) PAL_BG[PAL_LOGO * 16 + i] = gfx_logo_pal[i];
+    for (int y = 0; y < LOGO_H; y++)
+        for (int x = 0; x < LOGO_W; x++)
+            SCREENBLOCK(SB_FIELD)[(y + 2) * 32 + x] = gfx_logo_map[y * LOGO_W + x] | PAL_LOGO << 12;
+    for (int x = 0; x < 30; x++) {          /* rainbow brick borders */
+        int pal = PAL_BRICK + (x / 2) % 7;
+        SCREENBLOCK(SB_FIELD)[x] = (T_BRICK + (x & 1)) | pal << 12;
+        SCREENBLOCK(SB_FIELD)[19 * 32 + x] = (T_BRICK + (x & 1)) | (PAL_BRICK + 6 - (x / 2) % 7) << 12;
+    }
+    print(5, 9, PAL_BRICK + 4, "POCKET BRICK BREAKER");
+    print(1, 18, PAL_WALL, "A:LAUNCH/FIRE  B:TURBO MOVE");
+    fade_in();
+
+    int bx = 60 << 8, by = 100 << 8, bvx = 380, bvy = -300;
+    for (;;) {
+        vsync();
+        animate_palettes();
+        if (pressed & (KEY_UP | KEY_DOWN)) { row ^= 1; sfx_play(SFX_MOVE, 0); }
+        int dir = (keys & KEY_RIGHT ? 1 : 0) - (keys & KEY_LEFT ? 1 : 0);
+        repeat = dir ? repeat + 1 : 0;
+        if (dir && (repeat == 1 || (repeat > 18 && repeat % 4 == 0))) {     /* hold to run through */
+            if (row == 0) start_level = (start_level + dir + NUM_LEVELS) % NUM_LEVELS;
+            else if (repeat == 1) opt_mutators = !opt_mutators;
+            sfx_play(SFX_MOVE, 0);
+        }
+        print(7, 13, row == 0 ? PAL_BRICK + 2 : PAL_TEXT, row == 0 ? "> STAGE    <    >" : "  STAGE    <    >");
+        print_num(20, 13, PAL_BRICK + 2, start_level + 1, 2);
+        print(7, 15, row == 1 ? PAL_BRICK + 2 : PAL_TEXT, row == 1 ? "> MUTATORS <    >" : "  MUTATORS <    >");
+        print(20, 15, opt_mutators ? PAL_BRICK + 3 : PAL_BRICK + 0, opt_mutators ? "ON " : "OFF");
+        if (frame & 32) print(9, 11, PAL_TEXT, "PRESS START");
+        else clear_text(9, 11, 19, 11);
+
+        bx += bvx; by += bvy;               /* a ball wandering about */
+        if (bx < 4 << 8 || bx > 236 << 8) bvx = -bvx;
+        if (by < 12 << 8 || by > 148 << 8) bvy = -bvy;
+        sprite((bx >> 8) - 4, (by >> 8) - 4, O_BALL, OP_BALL, 0, 0, 0);
+        if (!(frame & 3)) particle(bx >> 8, by >> 8, 0, 0, 12, 14);
+        update_particles();
+
+        rnd();                              /* stir the generator while we wait */
+        if (pressed & (KEY_START | KEY_A)) break;
+    }
+    rng_state ^= frame * 2654435761u;
+    if (!rng_state) rng_state = 1;
+    sfx_play(SFX_SELECT, 0);
+    for (int i = 0; i < 14; i++) vsync();
+    fade_out();
+    for (int i = 0; i < MAX_PARTS; i++) parts[i].life = 0;
+    return start_level;
+}
+
+int main(void) {
+    REG_WAITCNT = 0x4317;         /* the usual fast cartridge timings */
+    video_init();
+    sfx_init();
+    REG_DISPSTAT |= 0x0008;       /* vblank interrupt */
+    REG_IE = 0x0001;
+    REG_IME = 1;
+    load_save();
+    int start = 0;
+    for (;;) {
+        start = title(start);
+        play_game(start);
+    }
+}

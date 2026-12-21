@@ -1,0 +1,144 @@
+# GBANOID levels. Each level: a "@ NAME" line, then up to 14 rows of 14 cells.
+#
+#   .        empty
+#   R O Y G C B P   normal bricks (red orange yellow green cyan blue purple)
+#   s        silver brick, 2 hits
+#   S        steel brick, 3 hits
+#   #        unbreakable
+#   X        explosive: takes its neighbours with it
+#   1 2      portals: a ball entering one leaves from the other of the same kind
+#   +        regenerator: regrows broken neighbours until destroyed
+#   W        shield generator: bricks within two cells are invulnerable
+#   / \      mirrors: turn the ball through 90 degrees, unbreakable
+#   M        magnet: bends the path of balls nearby
+#   ?        hidden brick: visible only while a ball is close
+#
+# These are stages 1-10; tools/gen.py generates stages 11-50.
+# The build fails if a level has a breakable brick that cannot be reached.
+
+@ FIRST LIGHT
+..............
+..............
+.RRRRRRRRRRRR.
+.OOOOOOOOOOOO.
+.YYYYYYYYYYYY.
+.GGGGGGGGGGGG.
+.CCCCCCCCCCCC.
+
+@ STAIRWAY
+..............
+P.............
+PB............
+PBC...........
+PBCG..........
+PBCGY.........
+PBCGYO........
+PBCGYOR.......
+PBCGYORP......
+PBCGYORPB.....
+PBCGYORPBC....
+PBCGYORPBCG...
+sssssssssssss.
+
+@ DIAMOND
+..............
+......RR......
+.....ROOR.....
+....ROYYOR....
+...ROYGGYOR...
+..ROYGssGYOR..
+.ROYGsSSsGYOR.
+..ROYGssGYOR..
+...ROYGGYOR...
+....ROYYOR....
+.....ROOR.....
+......RR......
+
+@ SHORT FUSE
+..............
+.BBBBBBBBBBBB.
+.BXBBBXXBBBXB.
+.BBBBBBBBBBBB.
+.CCCCCCCCCCCC.
+.CCCXCCCCXCCC.
+.CCCCCCCCCCCC.
+.GGGGGGGGGGGG.
+.GXGGGXXGGGXG.
+.GGGGGGGGGGGG.
+
+@ PILLARS
+..............
+PP.PP.PP.PP.PP
+PP.PP.PP.PP.PP
+BB.BB.BB.BB.BB
+BB.BB.BB.BB.BB
+CC.CC.CC.CC.CC
+CC.CC.CC.CC.CC
+GG.GG.GG.GG.GG
+GG.GG.GG.GG.GG
+#s.s#.ss.#s.s#
+
+@ HEARTBEAT
+..............
+..RRR....RRR..
+.RPPPR..RPPPR.
+RPssPPRRPPPPPR
+RPsPPPPPPPPPPR
+RPPPPPXXPPPPPR
+.RPPPPPPPPPPR.
+..RPPPPPPPPR..
+...RPPPPPPR...
+....RPPPPR....
+.....RPPR.....
+......RR......
+
+@ THE VAULT
+..............
+G..#......#..G
+G..#YYYYYY#..G
+C..#YsXXsY#..C
+C..#YsSSsY#..C
+B..#YsXXsY#..B
+B..#YYYYYY#..B
+P..########..P
+P............P
+.OO........OO.
+.RR........RR.
+
+@ CHECKMATE
+..............
+sBsBsBsBsBsBsB
+BsBXBsBsBsXsBs
+sPsPsPsPsPsPsP
+PsPsPsXXPsPsPs
+sCsCsCsCsCsCsC
+CsCXCsCsCsXsCs
+sGsGsGsGsGsGsG
+GsGsGsXXGsGsGs
+
+@ FORTRESS
+..............
+S.S.S.SS.S.S.S
+SSSSSSSSSSSSSS
+SRRRRRRRRRRRRS
+SROOOOXXOOOORS
+SROYYYYYYYYORS
+SROOOOXXOOOORS
+SRRRRRRRRRRRRS
+sss#ss..ss#sss
+..............
+...#......#...
+
+@ THE CORE
+#............#
+...SSSSSSSS...
+..S#PPPPPP#S..
+..SPsXssXsPS..
+..SPXBBBBXPS..
+..SPsBXXBsPS..
+..SPXBBBBXPS..
+..SPsXssXsPS..
+..S#PPPPPP#S..
+...SSSSSSSS...
+#.....##.....#
+...#......#...
