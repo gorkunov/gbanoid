@@ -212,13 +212,12 @@ int main(int argc, char **argv) {
                     if (*(int16_t *)(m + 10) < 0) y -= 400;
                     if (y > besty) { besty = y; best = b; }
                 }
-                buttons = (frames % 20 < 2) ? 1u << 8 : 0;
+                buttons = ((frames % 20 < 2) ? 1u << 8 : 0) | 1u << 10 | 1u << 11;     /* A now and then; both guns */
                 if (best >= 0) {
                     int target = (*(int32_t *)mem_at(ba + best * 20) >> 8) + (int)(frames / 90 % 5 - 2) * 5;
                     int centre = (*(int32_t *)mem_at(pa) >> 8) + *(int32_t *)mem_at(sa) / 2;
                     if (centre > target + 2) buttons |= 1u << 6;
                     if (centre < target - 2) buttons |= 1u << 7;
-                    if (abs(centre - target) > 24) buttons |= 1u << 0;
                 }
                 retro_run(); frames++;
             }

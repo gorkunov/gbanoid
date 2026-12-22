@@ -1,7 +1,8 @@
-/* Sound effects on the four PSG channels. */
+/* Sound effects: sampled, mixed in software, several at a time. */
 #ifndef SFX_H
 #define SFX_H
 #include "gba.h"
+#include "music.h"
 
 enum {
     SFX_BRICK,        /* param: combo step, raises the pitch */
@@ -39,6 +40,8 @@ enum {
     SFX_SYNERGY,
     SFX_COMBO,        /* param: pitch step */
     SFX_GEN_DOWN,     /* shield generator destroyed */
+    SFX_SLOWMO,
+    SFX_FINALE,       /* the last brick of a stage */
     SFX_COUNT
 };
 
@@ -46,5 +49,10 @@ void sfx_init(void);
 void sfx_update(void);                 /* once per frame */
 void sfx_play(int id, int param);
 void sfx_stop_all(void);
+
+void music_play(int track);            /* a MUS_ constant; -1 fades the music out */
+void music_volume(int percent);
+void music_speed(int percent);         /* 100 = normal; lower drags it down in pitch too */
+void music_enable(int on);
 
 #endif

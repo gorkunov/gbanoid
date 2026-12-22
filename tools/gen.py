@@ -11,6 +11,8 @@ import math
 import random
 import sys
 
+import icons
+
 COLS, ROWS = 14, 14
 TOTAL_LEVELS = 50          # the hand-made stages in levels.txt, then generated ones
 
@@ -152,18 +154,41 @@ def font_tile(ch):
 
 
 # ------------------------------------------------------------------- bricks
-def brick_base():
-    cv = canvas(16, 8, 3)
-    for y in range(8):
-        for x in range(16):
-            if x == 15 or y == 7:
-                cv[y][x] = 1
-            elif y == 0:
-                cv[y][x] = 4 if x == 14 else 5
+# Palette indices of a colour ramp from darkest to lightest: thirteen shades
+# per brick colour, of which ten form the main ramp.
+LEVELS = [1, 7, 2, 8, 3, 9, 4, 10, 5, 6]
+COOL, WARM = 11, 12               # a bluish shadow and a warm bounce light
+
+
+def shade(b, x=0, y=0, dither=0.6, levels=LEVELS):
+    """Brightness 0..1 -> palette index, with a touch of ordered dither."""
+    v = b * (len(levels) - 1) + ((0, 2, 3, 1)[(y & 1) * 2 + (x & 1)] / 4.0 - 0.375) * dither
+    return levels[max(0, min(len(levels) - 1, int(round(v))))]
+
+
+def brick_base(bands=None):
+    """A bevelled block lit from the top left."""
+    cv = canvas(16, 8)
+    for y in range(7):
+        for x in range(15):
+            b = bands[y] if bands else 0.66 - y * 0.065
+            b += 0.10 * math.exp(-((x - 3 - y * 1.5) ** 2) / 5.0)        # diagonal sheen
+            if y == 0:
+                b = 0.92 if x < 13 else 0.72
             elif x == 0:
-                cv[y][x] = 4
-            elif y == 6 or x == 14:
-                cv[y][x] = 2
+                b = 0.84 - y * 0.03
+            elif y == 6:
+                b = 0.16 if x < 14 else 0.08
+            elif x == 14:
+                b = 0.26 - y * 0.02
+            cv[y][x] = shade(b, x, y)
+    for x in range(1, 13, 4):
+        cv[6][x] = COOL
+    cv[5][13] = WARM
+    for x in range(16):
+        cv[7][x] = 1
+    for y in range(8):
+        cv[y][15] = 1
     return cv
 
 
@@ -174,11 +199,10 @@ CRACK_B = [(3, 1), (4, 2), (5, 3), (4, 4), (3, 5), (12, 6), (11, 5), (12, 4), (1
 def brick(style):
     cv = brick_base()
     if style == 'normal':
-        cv[2][2] = cv[2][3] = 6
-        cv[3][2] = 5
-        for x in range(5, 13):
-            cv[5][x] = 2 if x % 2 else 3      # dithered lower shade
+        cv[1][2] = cv[1][3] = cv[2][2] = 6    # glint
+        cv[2][3] = 5
     elif style.startswith('silver'):
+        cv = brick_base([0.9, 0.86, 0.7, 0.34, 0.5, 0.72, 0.2])     # chrome: sky, horizon, ground
         for x in range(3, 13):
             cv[2][x] = 2
             cv[5][x] = 5
@@ -187,6 +211,7 @@ def brick(style):
             cv[y][12] = 5
         cv[3][5] = cv[3][6] = cv[4][5] = 6    # glint
     elif style.startswith('steel'):
+        cv = brick_base([0.8, 0.6, 0.52, 0.44, 0.4, 0.34, 0.2])
         for (x, y) in ((2, 2), (12, 2), (2, 4), (12, 4)):
             cv[y][x] = 6
             cv[y + 1][x + 1] = 1
@@ -196,16 +221,15 @@ def brick(style):
             cv[3][x] = 4
             cv[4][x] = 2
     elif style == 'gold':
+        cv = brick_base([0.92, 0.82, 0.7, 0.56, 0.46, 0.36, 0.2])
         for x in range(2, 13):
             cv[2][x] = 5
             cv[5][x] = 2
         for y in range(2, 6):
             cv[y][2] = 5
             cv[y][12] = 2
-        for x in range(3, 12):
-            for y in range(3, 5):
-                cv[y][x] = 4 if (x + y) % 3 == 0 else 3
         cv[3][4] = cv[3][9] = 6
+        cv[4][5] = cv[4][10] = WARM
     elif style == 'tnt':
         for y in range(1, 6):
             for x in range(1, 14):
@@ -293,10 +317,49 @@ def brick(style):
     return cv
 
 
+BLAST_FRAMES = 6
+BLAST_HEAT = [1, 2, 7, 3, 8, 4, 5, 6]            # the fire ball palette, coldest to hottest
+
+
+def blast_frame(size, f):
+    """One frame of an explosion: a ragged fireball that swells, cools from
+    the middle outwards into a ring of embers, with a shock ring ahead of it."""
+    t = f / (BLAST_FRAMES - 1.0)
+    half = size / 2.0
+    radius = half * 0.94 * (1 - (1 - t) ** 2.2) + half * 0.06
+    hole = max(0.0, (t - 0.3) / 0.7) ** 0.8 * 0.93
+    shock = half * 0.97 * min(1.0, 0.45 + t * 1.3)
+    rnd = random.Random(900 + f // 2)
+    lobes = [(rnd.randint(3, 11), rnd.uniform(0, 6.28), rnd.uniform(0.04, 0.11)) for _ in range(4)]
+    cv = canvas(size, size)
+    for y in range(size):
+        for x in range(size):
+            dx, dy = x + 0.5 - half, y + 0.5 - half
+            d = math.hypot(dx, dy)
+            a = math.atan2(dy, dx)
+            edge = radius * (1 + sum(amp * math.sin(a * k + ph + f * 0.5) for k, ph, amp in lobes))
+            pos = d / edge if edge > 0 else 9
+            dith = ((0, 2, 3, 1)[(y & 1) * 2 + (x & 1)] / 4.0 - 0.375)
+            if hole + dith * 0.12 < pos <= 1:
+                heat = (1 - (pos - hole) / (1 - hole + 0.001)) ** 0.7 * (1.15 - t * 0.95)
+                if t > 0.55 and heat + dith * 0.5 < 0.12:
+                    continue                                  # the embers break up as they die
+                cv[y][x] = BLAST_HEAT[max(0, min(7, int(heat * 8 + dith * 1.2)))]
+            elif t < 0.75 and abs(d - shock) < (1.3 if size > 32 else 0.8) and d > edge:
+                if t < 0.4 or (x + y) & 1:
+                    cv[y][x] = BLAST_HEAT[5 if t < 0.4 else 3]
+    return cv
+
+
 def ramp(base):
-    """Palette entries 1..6 for a brick colour (outline .. specular)."""
+    """Palette entries 1..13 for a brick colour: the classic six (outline,
+    shadow, base, light, lighter, specular), four in-between shades, a cool
+    shadow, a warm bounce light and a deep saturated tone."""
     return [mul(base, 0.22), mul(base, 0.58), base, mix(base, WHITE, 0.33),
-            mix(base, WHITE, 0.62), mix(base, WHITE, 0.92)]
+            mix(base, WHITE, 0.62), mix(base, WHITE, 0.92),
+            mul(base, 0.40), mul(base, 0.79), mix(base, WHITE, 0.16), mix(base, WHITE, 0.48),
+            mix(mul(base, 0.45), (40, 24, 110), 0.40), mix(base, (255, 236, 190), 0.55),
+            mix(mul(base, 0.7), (base[0] * 1.1, base[1] * 0.7, base[2] * 0.9), 0.5)]
 
 
 BRICK_COLOURS = [
@@ -471,8 +534,8 @@ LOGO_PAL = {
 def paddle(w, plain=False):
     sw = 32 if w <= 32 else (48 if w == 48 else 64)
     cv = canvas(sw, 8)
-    fill = {1: 5, 2: 4, 3: 3, 4: 3, 5: 2, 6: 2}
-    cap = {1: 9, 2: 8, 3: 8, 4: 7, 5: 7, 6: 7}
+    fill = {1: 6, 2: 5, 3: 4, 4: 11, 5: 3, 6: 10}      # a metal tube: seven greys
+    cap = {1: 13, 2: 14, 3: 9, 4: 8, 5: 12, 6: 7}        # glowing ends: six shades
     for y in range(8):
         inset = 2 if y in (0, 7) else (1 if y in (1, 6) else 0)
         for x in range(inset, w - inset):
@@ -495,84 +558,83 @@ def paddle(w, plain=False):
     return cv
 
 
-BALL = ["........",
-        "..455...",
-        ".46653..",
-        ".56543..",
-        ".55433..",
-        ".33332..",
-        "..322...",
-        "........"]
+BALL_LEVELS = [1, 2, 7, 3, 8, 4, 5, 6]
 
-BALL_FLAT = ["........",
-             "........",
-             ".455553.",
-             "46655532",
-             "55543332",
-             ".333222.",
-             "........",
-             "........"]
-BALL_TALL = ["...45...",
-             "..4653..",
-             "..5653..",
-             "..5543..",
-             "..5433..",
-             "..3332..",
-             "..3322..",
-             "...22..."]
 
+def ball_art(rx, ry):
+    """A shaded sphere (or the squashed one shown for a moment after a bounce)."""
+    cv = canvas(8, 8)
+    for y in range(8):
+        for x in range(8):
+            dx, dy = (x + 0.5 - 4) / rx, (y + 0.5 - 4) / ry
+            d2 = dx * dx + dy * dy
+            if d2 > 1.0:
+                continue
+            nz = math.sqrt(1 - d2)
+            light = max(0.0, -dx * 0.48 - dy * 0.58 + nz * 0.66)        # lit from the upper left
+            cv[y][x] = shade(0.10 + 0.86 * light, x, y, 0.0, BALL_LEVELS)
+            if (dx + 0.38) ** 2 + (dy + 0.42) ** 2 < 0.06:
+                cv[y][x] = 6
+            elif d2 > 0.55 and dx > 0.25 and dy > 0.25:
+                cv[y][x] = 9                                             # bounce light on the dark side
+    return cv
+
+
+# Capsule pictures: # white, y yellow, r red, c cyan, g grey, k dark.
 ICONS = {
-    'DIVIDER': "..#../...../#####/...../..#..",
-    'GRAVITY': "..#../..#../#.#.#/.###./..#..",
-    'TWIN':    "##.#.##/##.#.##/...#.../##.#.##/##.#.##",
-    'MYSTERY': ".###./#...#/..##./...../..#..",
-    'EXPAND':  "..#...#../.#.....#./#########/.#.....#./..#...#..",
-    'MULTI':   "...##..../...##..../........./.##..##../.##..##..",
-    'BREAKER': "#.#.###../.#.#####./#.#.#####/.#.#####./#.#.###..",
-    'LASER':   "...##/..##./.####/..##./.##..",
-    'CATCH':   "##...##/##...##/##...##/#######/.#####.",
-    'SLOW':    "#####/.###./..#../.###./#####",
-    'LIFE':    ".##.##./#######/#######/.#####./..###..",
-    'SHIELD':  "...#.../..###../...#.../......./#######",
-    'BLAST':   "#..#..#/.#.#.#./###.###/.#.#.#./#..#..#",
-    'DOUBLE':  "....###/#.#...#/.#..###/#.#.#../....###",
-    'SHRINK':  ".#.....#./..#...#../####.####/..#...#../.#.....#.",
-    'FAST':    "#..#.../.#..#../..#..#./.#..#../#..#...",
-    'REVERSE': ".#...../#######/.#...#./#######/.....#.",
-    'GHOST':   ".###./#...#/..##./...../..#..",
-    'ANCHOR':  "..#../.###./..#../#.#.#/.###.",
-    'SKULL':   ".#####./#..#..#/#######/.##.##./.#.#.#.",
+    'EXPAND':  ["..#....#..", ".##....##.", "###cccc###", "###cccc###", ".##....##.", "..#....#.."],
+    'MULTI':   ["....##....", "...####...", "...#gg#...", "....gg....", ".##....##.", "####..####", "#gg#..#gg#", ".gg....gg."],
+    'BREAKER': ["y.....##..", ".yy..####.", "yyryy#####", ".yyry####g", "yyryy###gg", ".yy..#ggg.", "y.....gg.."],
+    'LASER':   [".y......y.", ".r......r.", ".r......r.", ".r......r.", "..........", "c########c", "cggggggggc"],
+    'CATCH':   ["....##....", "...####...", "....gg....", "c........c", "c........c", "##......##", ".########.", "..gggggg.."],
+    'SLOW':    ["##########", ".#......#.", "..#yyyy#..", "...#yy#...", "....##....", "...#y.#...", "..#.y..#..", ".#yyyyyy#.", "##########"],
+    'LIFE':    [".rr....rr.", "r##r..rrrr", "r#rrrrrrrr", "rrrrrrrrrr", ".rrrrrrrr.", "..rrrrrr..", "...rrrr...", "....rr...."],
+    'SHIELD':  ["....##....", "...####...", "....gg....", "..........", "..........", "cccccccccc", "##########", "cccccccccc"],
+    'BLAST':   ["#...#...#.", ".#..#..#..", "..#rrr#...", "###r#r###.", "..#rrr#...", ".#..#..#..", "#...#...#."],
+    'DOUBLE':  ["......###.", ".....#...#", ".........#", "k.k.....#.", ".k.....#..", "k.k...#...", ".....#####"],
+    'DIVIDER': ["....##....", "....##....", "...k..k...", "..k....k..", ".k......k.", "##......##", "##......##"],
+    'MAGNET':  [".rr....cc.", ".rr....cc.", ".##....##.", ".##....##.", ".##....##.", ".###..###.", "..######..", "...gggg..."],
+    'GRAVITY': ["....yy....", "....yy....", "..######..", "yy######yy", "yy####ggyy", "..##gggg..", "....yy....", "....yy...."],
+    'SHRINK':  ["#........#", "##......##", "###.cc.###", "###.cc.###", "##......##", "#........#"],
+    'FAST':    ["#...#.....", ".#...#....", "..#...#...", "...#...#..", "..#...#...", ".#...#....", "#...#....."],
+    'REVERSE': ["..#.......", ".##.......", "#########.", ".##.......", ".......y..", ".......yy.", ".yyyyyyyyy", ".......yy.", ".......y.."],
+    'GHOST':   ["..######..", ".########.", "##kk##kk##", "##kk##kk##", "##########", "##########", "#g######g#", "#.g#..#g.#"],
+    'ANCHOR':  ["....##....", "...#..#...", "....##....", "..######..", "....##....", "#...##...#", "#...##...#", ".#..##..#.", "..gggggg.."],
+    'MYSTERY': ["..######..", ".##....##.", ".......##.", "......##..", "....###...", "....##....", "..........", "....yy....", "....yy...."],
 }
+ICON_INK = {'#': 6, 'y': 10, 'c': 12, 'r': 13, 'g': 14, 'k': 15}
 # capsule order defines the CAP_* ids used by the game
 CAPSULES = [
     ('EXPAND', 0), ('MULTI', 1), ('BREAKER', 2), ('LASER', 1), ('CATCH', 0), ('SLOW', 0),
-    ('LIFE', 2), ('SHIELD', 1), ('BLAST', 2), ('DOUBLE', 2), ('DIVIDER', 2), ('GRAVITY', 1), ('TWIN', 0),
-    ('SHRINK', 3), ('FAST', 3), ('REVERSE', 4), ('GHOST', 4), ('ANCHOR', 4), ('SKULL', 3),
+    ('LIFE', 2), ('SHIELD', 1), ('BLAST', 2), ('DOUBLE', 2), ('DIVIDER', 2), ('GRAVITY', 1), ('MAGNET', 1),
+    ('SHRINK', 3), ('FAST', 3), ('REVERSE', 4), ('GHOST', 4), ('ANCHOR', 4),
 ]
 CAPSULE_BASES = [(48, 184, 72), (56, 116, 240), (232, 164, 28), (220, 40, 52), (144, 56, 208), (130, 134, 150)]
 
-PILL = ["..############..",
-        ".#444444444444#.",
-        "#33333333333333#",
-        "#33333333333333#",
-        "#33333333333333#",
-        ".#222222222222#.",
-        "..############..",
-        "................"]
-
-
 def capsule(name):
-    cv = canvas(16, 8)
-    for y in range(8):
-        for x in range(16):
-            ch = PILL[y][x]
-            cv[y][x] = 1 if ch == '#' else (0 if ch == '.' else int(ch))
-    g = parse(ICONS[name])
-    x0 = (16 - len(g[0])) // 2
-    for y in range(5):
-        for x in range(len(g[0])):
-            if g[y][x]:
-                cv[1 + y][x0 + x] = 6
+    """A 16x16 rounded badge in the capsule's class colour, with its picture."""
+    cv = canvas(16, 16)
+    body = [5, 8, 4, 4, 3, 3, 3, 7, 7, 2, 2, 9]          # rows 2..13, light to dark
+    for y in range(1, 15):
+        inset = {1: 3, 2: 1, 13: 1, 14: 3}.get(y, 0)
+        for x in range(inset, 16 - inset):
+            edge = y in (1, 14) or x in (inset, 15 - inset)
+            cv[y][x] = 1 if edge else body[y - 2]
+    cv[2][2] = cv[13][2] = cv[2][13] = cv[13][13] = 1
+    for x in range(4, 9):                                 # gloss
+        cv[3][x] = 5
+    cv[4][3] = cv[5][2] = 5
+    cv[12][12] = cv[11][13] = 8                           # bounce light
+    art = ICONS[name]
+    x0, y0 = 3, 3 + (10 - len(art)) // 2
+    for y, row in enumerate(art):                         # drop shadow first, then the picture
+        for x, ch in enumerate(row):
+            if ch != '.' and cv[y0 + y + 1][x0 + x + 1] != 1:
+                cv[y0 + y + 1][x0 + x + 1] = 9
+    for y, row in enumerate(art):
+        for x, ch in enumerate(row):
+            if ch != '.':
+                cv[y0 + y][x0 + x] = ICON_INK[ch]
     return cv
 
 
@@ -860,11 +922,16 @@ def main():
         idx = bg.add_canvas(None, pattern(n))
         if n == 0:
             bg.names['T_PATTERN'] = idx[0]
+    slot_map = bg.add_canvas(None, icons.slot_machine(), dedupe=True)
+    bg.names['T_REEL'] = bg.add_canvas(None, icons.reel_strip())[0]
     logo_map = bg.add_canvas(None, logo(), dedupe=True)
     if len(bg.tiles) > 1024:
         sys.exit('too many background tiles')
     c.append(bg.emit('gfx_bg_tiles'))
     c.append(c_array('u16', 'gfx_logo_map', logo_map))
+    c.append(c_array('u16', 'gfx_slot_map', slot_map))
+    c.append(c_array('u16', 'gfx_slot_pal', [rgb(v) for v in icons.SLOT_PAL], '0x%04X'))
+    defs['SLOT_W'], defs['SLOT_H'] = icons.SLOT_W // 8, icons.SLOT_H // 8
     defs.update(bg.names)
     defs['NUM_PATTERNS'] = 6
     defs['LOGO_W'], defs['LOGO_H'] = 30, 6
@@ -875,7 +942,7 @@ def main():
     pal[0][14], pal[0][15] = (248, 248, 248), (20, 20, 44)
     bank_bases = BRICK_COLOURS + [SILVER, STEEL, GOLD, TNT]
     for i, base in enumerate(bank_bases):
-        pal[1 + i][1:7] = ramp(base)
+        pal[1 + i][1:14] = ramp(base)
         pal[1 + i][14] = mix(base, WHITE, 0.30)
         pal[1 + i][15] = mul(base, 0.25)
     pal[11][1] = (36, 16, 16)
@@ -916,16 +983,29 @@ def main():
     ob.add_canvas('O_PAD_CAP', [row[0:8] for row in full])
     ob.add_canvas('O_PAD_MID', [row[16:48] for row in full])
     light = canvas(8, 8)
-    for x in range(2, 6):
-        light[3][x], light[4][x] = 9, 8
+    for x in range(1, 7):
+        light[3][x], light[4][x] = (14, 9) if 2 <= x <= 5 else (13, 8)
+    light[2][3] = light[2][4] = 13
     ob.add_canvas('O_PAD_LIGHT', light)
-    for art in (BALL, BALL_FLAT, BALL_TALL):
-        idx = ob.add_canvas(None, [[0 if ch == '.' else int(ch) for ch in row] for row in art])
-        if art is BALL:
+    # a laser turret for each end of the paddle
+    gun = [[0, 0, 1, 1, 1, 1, 0, 0],
+           [0, 1, 14, 9, 9, 8, 1, 0],
+           [0, 1, 9, 8, 8, 7, 1, 0],
+           [0, 1, 5, 4, 3, 2, 1, 0],
+           [0, 1, 5, 4, 3, 2, 1, 0],
+           [1, 1, 9, 8, 8, 7, 1, 1],
+           [1, 5, 4, 4, 3, 3, 2, 1],
+           [1, 1, 1, 1, 1, 1, 1, 1]]
+    ob.add_canvas('O_GUN', gun)
+    for n, (rx, ry) in enumerate(((3, 3), (4, 2), (2, 4))):       # round, flat, tall
+        idx = ob.add_canvas(None, ball_art(rx, ry))
+        if n == 0:
             ob.names['O_BALL'] = idx[0]
     shot = canvas(8, 8)
     for y, v in enumerate([3, 3, 2, 2, 1, 1, 1]):
         shot[y][3] = shot[y][4] = v
+        if 1 <= y <= 5:
+            shot[y][2] = shot[y][5] = 1          # a red glow either side of the bolt
     ob.add_canvas('O_SHOT', shot)
     for i, (name, _) in enumerate(CAPSULES):
         idx = ob.add_canvas(None, capsule(name))
@@ -961,6 +1041,15 @@ def main():
             idx = ob.add(p)
             if size == 3 and col == 1:
                 ob.names['O_PARTICLE'] = idx
+    for size, name in ((64, 'O_BLAST'), (32, 'O_BLAST_SMALL')):       # explosions: six frames each, fire palette
+        for f in range(BLAST_FRAMES):
+            idx = ob.add_canvas(None, blast_frame(size, f))
+            if f == 0:
+                ob.names[name] = idx[0]
+    for n, fn in enumerate(icons.MUTATOR_ICONS):                  # 32x32 each: 16 tiles in a row
+        idx = ob.add_canvas(None, icons.mutator_icon(fn))
+        if n == 0:
+            ob.names['O_MUTATOR'] = idx[0]
     c.append(ob.emit('gfx_obj_tiles'))
     defs.update(ob.names)
 
@@ -972,22 +1061,32 @@ def main():
             [(150, 22, 32), (240, 62, 62), (255, 176, 156)]]
     for i in range(3):
         op[i][1:6] = body
+        op[i][6], op[i][10], op[i][11] = (200, 208, 232), (95, 104, 138), (145, 155, 188)
         op[i][7:10] = caps[i]
+        op[i][12], op[i][13] = mix(caps[i][0], caps[i][1], 0.5), mix(caps[i][1], caps[i][2], 0.5)
+        op[i][14] = mix(caps[i][2], WHITE, 0.6)
     balls = [[(104, 116, 150), (188, 198, 222), (226, 232, 246), (246, 248, 255), (255, 255, 255)],
              [(164, 32, 12), (240, 92, 20), (255, 160, 40), (255, 222, 92), (255, 250, 204)],
              [(112, 20, 124), (204, 52, 204), (240, 112, 240), (250, 184, 250), (255, 236, 255)]]
     for i in range(3):
         op[3 + i][2:7] = balls[i]
+        op[3 + i][1] = mul(balls[i][0], 0.6)
+        op[3 + i][7], op[3 + i][8] = mix(balls[i][0], balls[i][1], 0.5), mix(balls[i][1], balls[i][2], 0.5)
+        op[3 + i][9] = mix(balls[i][0], (120, 150, 255), 0.45)
     for i, base in enumerate(CAPSULE_BASES):
         op[6 + i][1:7] = [mul(base, 0.25), mul(base, 0.50), mul(base, 0.72), base, mix(base, WHITE, 0.5), WHITE]
+        op[6 + i][7:10] = [mul(base, 0.60), mix(base, WHITE, 0.25), mul(base, 0.36)]
+        op[6 + i][10], op[6 + i][12], op[6 + i][13] = (255, 224, 80), (140, 230, 255), (240, 60, 70)
+        op[6 + i][14], op[6 + i][15] = (176, 184, 206), (20, 18, 36)
     op[13][1:4] = [(255, 80, 60), (255, 222, 120), (255, 255, 255)]
     op[12][1:16] = PARTICLE_PAL
     op[14][1:4] = [(255, 190, 245), (240, 120, 250), (176, 96, 228)]
+    op[15] = list(icons.ICON_PAL)
     c.append(c_array('u16', 'gfx_obj_pal', [rgb(v) for bank in op for v in bank], '0x%04X'))
     c.append(c_array('u8', 'capsule_pal', [6 + cls for _, cls in CAPSULES]))
     c.append(c_array('u16', 'capsule_glow', [rgb(mul(b, 0.25)) for b in CAPSULE_BASES] +
                      [rgb(mix(b, WHITE, 0.80)) for b in CAPSULE_BASES], '0x%04X'))
-    defs.update(OP_PADDLE=0, OP_BALL=3, OP_CAPSULE=6, OP_MYSTERY=11, OP_SHOT=13, OP_PARTICLE=12, OP_WAVE=14)
+    defs.update(OP_PADDLE=0, OP_BALL=3, OP_CAPSULE=6, OP_MYSTERY=11, OP_SHOT=13, OP_PARTICLE=12, OP_WAVE=14, OP_ICON=15)
     defs['NUM_CAPSULE_PALS'] = len(CAPSULE_BASES)
     for i, (name, _) in enumerate(CAPSULES):
         defs['CAP_' + name] = i
@@ -1029,6 +1128,8 @@ extern const u16 gfx_level_tint[%d];
 extern const u8 capsule_pal[NUM_CAPSULES];
 extern const u16 capsule_glow[NUM_CAPSULE_PALS * 2];
 extern const u16 gfx_logo_pal[16];
+extern const u16 gfx_slot_map[SLOT_W * SLOT_H];
+extern const u16 gfx_slot_pal[16];
 extern const u16 gfx_special_pal[16];
 extern const u8 level_bricks[NUM_LEVELS * %d];
 extern const char *const level_names[NUM_LEVELS];

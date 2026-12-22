@@ -18,15 +18,37 @@ CFLAGS  := -mcpu=arm7tdmi -mthumb -mthumb-interwork -O2 -std=gnu11 -ffreestandin
            -Wall -Wextra -Isrc -I$(BUILD)
 LDFLAGS := -nostdlib -nostartfiles -T gba.ld -Wl,--gc-sections -Wl,-Map,$(BUILD)/$(NAME).map -Wl,--no-warn-rwx-segments
 
-OBJS := $(BUILD)/crt0.o $(BUILD)/main.o $(BUILD)/sfx.o $(BUILD)/gen.o
+OBJS := $(BUILD)/crt0.o $(BUILD)/main.o $(BUILD)/sfx.o $(BUILD)/gen.o $(BUILD)/snd.o \
+        $(BUILD)/music.o $(BUILD)/music_data.o
 
 all: $(BUILD)/$(NAME).gba
 
-$(BUILD)/gen.c: tools/gen.py levels.txt
+$(BUILD)/gen.c: tools/gen.py tools/icons.py levels.txt
 	@mkdir -p $(BUILD)
 	$(PY) tools/gen.py levels.txt $(BUILD)
 
 $(BUILD)/gen.h: $(BUILD)/gen.c
+
+$(BUILD)/snd.c: tools/synth.py
+	@mkdir -p $(BUILD)
+	$(PY) tools/synth.py $(BUILD)
+
+$(BUILD)/snd.h: $(BUILD)/snd.c
+
+$(BUILD)/music.c: tools/music.py tools/synth.py
+	@mkdir -p $(BUILD)
+	$(PY) tools/music.py $(BUILD)
+
+$(BUILD)/music.h $(BUILD)/music.s: $(BUILD)/music.c
+
+$(BUILD)/music.o: $(BUILD)/music.c src/gba.h
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(BUILD)/music_data.o: $(BUILD)/music.s
+	$(CC) -mcpu=arm7tdmi -c $< -o $@
+
+$(BUILD)/snd.o: $(BUILD)/snd.c src/gba.h
+	$(CC) $(CFLAGS) -c $< -o $@
 
 $(BUILD)/crt0.o: src/crt0.s
 	@mkdir -p $(BUILD)
@@ -35,7 +57,7 @@ $(BUILD)/crt0.o: src/crt0.s
 $(BUILD)/gen.o: $(BUILD)/gen.c src/gba.h
 	$(CC) $(CFLAGS) -c $< -o $@
 
-$(BUILD)/%.o: src/%.c src/gba.h src/sfx.h $(BUILD)/gen.h
+$(BUILD)/%.o: src/%.c src/gba.h src/sfx.h $(BUILD)/gen.h $(BUILD)/snd.h $(BUILD)/music.h
 	$(CC) $(CFLAGS) -c $< -o $@
 
 $(BUILD)/$(NAME).elf: $(OBJS) gba.ld

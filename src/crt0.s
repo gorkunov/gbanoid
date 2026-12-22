@@ -57,6 +57,23 @@ irq_handler:
     ldrh    r2, [r0, #-8]           @ 0x03FFFFF8
     orr     r2, r2, r1
     strh    r2, [r0, #-8]
+
+    tst     r1, #1                  @ vblank: point the sound DMA at the frame
+    bxeq    lr                      @ of audio mixed since the last one
+    ldr     r2, =snd_next
+    ldr     r3, [r2]
+    cmp     r3, #0
+    bxeq    lr
+    add     r0, r0, #0xBC           @ DMA1SAD; its control word is 10 bytes on
+    mov     r1, #0
+    strh    r1, [r0, #10]
+    str     r3, [r0]
+    ldr     r1, =0xB640
+    strh    r1, [r0, #10]
+    ldr     r1, =snd_flip           @ and hand the other buffer to the mixer
+    ldr     r1, [r1]
+    eor     r3, r3, r1
+    str     r3, [r2]
     bx      lr
 
     .thumb

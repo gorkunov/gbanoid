@@ -1,229 +1,188 @@
-/* A tiny sequencer for the Game Boy PSG: every effect is one or two tracks,
- * a track is a list of steps on one channel, and a step is a note with an
- * envelope that lasts a number of frames. */
+/* Sound: a software mixer. Every effect is a PCM sample synthesised at build
+ * time by tools/synth.py; up to eight play at once over one looping music
+ * track (tools/music.py), mixed into one frame of audio (304 samples) per
+ * video frame and fed to the Direct Sound FIFO by DMA 1. The vblank interrupt
+ * in crt0.s swaps the two frame buffers. */
 #include "sfx.h"
-#include "gen.h"
+#include "snd.h"
+
+_Static_assert(SFX_COUNT == SND_COUNT, "sfx.h and tools/synth.py disagree");
+
+#define FRAME 304                 /* samples per video frame at SND_RATE */
+#define VOICES 8
+#define HOT __attribute__((section(".iwram.text"), target("arm"), noinline))
 
 typedef struct {
-    u8 note;      /* MIDI note (0 = rest); for the noise channel: its frequency byte */
-    u8 env;       /* volume << 4 | direction << 3 | pace, as in the envelope register */
-    u8 duty;      /* 0..3 = 12.5 / 25 / 50 / 75 % */
-    u8 sweep;     /* channel 1 sweep register, 0 = none */
-    u8 frames;
-} Step;
+    const s8 *data;               /* 0 = free */
+    u32 pos, end, step;           /* 20.12 fixed point */
+    u8 id, priority;
+    u16 age;
+} Voice;
 
-typedef struct {
-    u8 channel;   /* 0, 1 = square, 2 = wave, 3 = noise */
-    u8 priority;
-    u8 count;
-    const Step *steps;
-} Track;
+static Voice voices[VOICES];
+static s8 frames[2][FRAME] __attribute__((aligned(4)));
+static s32 acc[FRAME];             /* the mix, 64 times full scale */
+static u8 started[SFX_COUNT];     /* the tick each sound last started on */
+static u8 tick;
 
-#define N(a) (sizeof(a) / sizeof((a)[0]))
-#define TRACK(ch, prio, steps) { ch, prio, N(steps), steps }
+/* Read by the interrupt handler: the buffer to play from the next vblank
+ * (0 = sound off), and the value that turns one buffer address into the other. */
+/* music: one looping stream with its own volume (0-64) and speed */
+#define MUS_FULL 30
+static const s8 *mus;             /* 0 = silent */
+static u32 mus_pos, mus_end, mus_step = 4096, mus_want_step = 4096;      /* 20.12 fixed point */
+static int mus_vol, mus_want_vol = MUS_FULL, mus_track = -1, mus_next = -1, mus_on = 1;
 
-/* note names */
-enum { C3 = 48, D3 = 50, E3 = 52, G3 = 55, A3 = 57, B3 = 59,
-       C4 = 60, D4 = 62, E4 = 64, F4 = 65, G4 = 67, A4 = 69, B4 = 71,
-       C5 = 72, D5 = 74, E5 = 76, F5 = 77, G5 = 79, A5 = 81, B5 = 83,
-       C6 = 84, D6 = 86, E6 = 88, G6 = 91, A6 = 93, C7 = 96, D7 = 98, E7 = 100, G7 = 103, C8 = 108 };
+s8 *volatile snd_next;
+u32 snd_flip;
 
-/* sweep register: time << 4 | 8 (pitch down) | shift */
-#define SWEEP_DOWN(time, shift) ((time) << 4 | 8 | (shift))
-#define SWEEP_UP(time, shift) ((time) << 4 | (shift))
-/* noise byte: clock shift << 4 | 7-bit mode << 3 | divider */
-#define NOISE(shift, div) ((shift) << 4 | (div))
-#define NOISE7(shift, div) ((shift) << 4 | 8 | (div))
-
-static const Step s_brick[] = { { C5, 0xB1, 2, 0, 4 }, { C6, 0x61, 1, 0, 4 } };
-static const Step s_paddle[] = { { G3, 0xC1, 2, 0, 3 }, { D4, 0x71, 2, 0, 3 } };
-static const Step s_wall[] = { { G5, 0x51, 0, 0, 2 } };
-static const Step s_hard[] = { { G6, 0xA1, 0, 0, 2 }, { D7, 0x71, 0, 0, 3 } };
-static const Step s_hard_n[] = { { NOISE7(1, 1), 0x71, 0, 0, 3 } };
-static const Step s_gold[] = { { C7, 0xA1, 0, 0, 2 }, { G7, 0x81, 0, 0, 2 }, { C7, 0x41, 0, 0, 4 } };
-static const Step s_explode_n[] = { { NOISE(4, 2), 0xF1, 0, 0, 3 }, { NOISE(6, 1), 0xE2, 0, 0, 8 }, { NOISE(7, 2), 0x93, 0, 0, 16 } };
-static const Step s_explode[] = { { C4, 0xD1, 2, SWEEP_DOWN(1, 3), 10 } };
-static const Step s_shot[] = { { E6, 0x81, 1, SWEEP_DOWN(1, 3), 6 } };
-static const Step s_launch[] = { { C4, 0xA1, 2, SWEEP_UP(1, 4), 9 } };
-static const Step s_catch[] = { { E4, 0xF0, 0, 0, 3 }, { A3, 0x80, 0, 0, 3 } };
-static const Step s_shield[] = { { C3, 0xF0, 0, 0, 3 }, { C4, 0xF0, 0, 0, 3 }, { G4, 0xF0, 0, 0, 4 }, { C5, 0x80, 0, 0, 6 } };
-static const Step s_lost[] = { { C5, 0xF3, 2, SWEEP_DOWN(2, 5), 42 } };
-static const Step s_lost_n[] = { { NOISE(5, 3), 0xA3, 0, 0, 30 } };
-static const Step s_good[] = { { C5, 0xC2, 2, 0, 4 }, { E5, 0xC2, 2, 0, 4 }, { G5, 0xC2, 2, 0, 4 }, { C6, 0xC2, 2, 0, 9 } };
-static const Step s_good2[] = { { 0, 0, 0, 0, 2 }, { E4, 0x82, 1, 0, 4 }, { G4, 0x82, 1, 0, 4 }, { C5, 0x82, 1, 0, 4 }, { E5, 0x82, 1, 0, 8 } };
-static const Step s_bad[] = { { B4, 0xD2, 0, 0, 6 }, { F4, 0xD2, 0, 0, 6 }, { B3, 0xD3, 0, 0, 14 } };
-static const Step s_bad2[] = { { F4, 0x92, 0, 0, 6 }, { B3, 0x92, 0, 0, 6 }, { F4 - 12, 0x93, 0, 0, 14 } };
-static const Step s_expand[] = { { C4, 0xC2, 2, SWEEP_UP(2, 4), 14 }, { C6, 0xA1, 2, 0, 6 } };
-static const Step s_shrink[] = { { C6, 0xC2, 0, SWEEP_DOWN(2, 4), 16 }, { C4, 0x91, 0, 0, 6 } };
-static const Step s_multi[] = { { E5, 0xC1, 2, 0, 3 }, { 0, 0, 0, 0, 1 }, { G5, 0xC1, 2, 0, 3 }, { 0, 0, 0, 0, 1 }, { C6, 0xC1, 2, 0, 3 }, { 0, 0, 0, 0, 1 }, { E6, 0xC2, 2, 0, 8 } };
-static const Step s_life[] = { { G5, 0xD2, 2, 0, 5 }, { C6, 0xD2, 2, 0, 5 }, { E6, 0xD2, 2, 0, 5 }, { G6, 0xD2, 2, 0, 5 }, { E6, 0xD2, 2, 0, 5 }, { G6, 0xD3, 2, 0, 16 } };
-static const Step s_life2[] = { { E5, 0x92, 1, 0, 5 }, { G5, 0x92, 1, 0, 5 }, { C6, 0x92, 1, 0, 5 }, { E6, 0x92, 1, 0, 5 }, { C6, 0x92, 1, 0, 5 }, { E6, 0x93, 1, 0, 16 } };
-static const Step s_power[] = { { C4, 0xD2, 3, SWEEP_UP(1, 3), 8 }, { G5, 0xC1, 3, 0, 3 }, { C6, 0xC1, 3, 0, 3 }, { G6, 0xC2, 3, 0, 8 } };
-static const Step s_power_n[] = { { NOISE(3, 1), 0x82, 0, 0, 10 } };
-static const Step s_tick[] = { { C5, 0x61, 1, 0, 2 } };
-static const Step s_start[] = { { G4, 0xC2, 2, 0, 6 }, { C5, 0xC2, 2, 0, 6 }, { E5, 0xC2, 2, 0, 6 }, { G5, 0xC2, 2, 0, 6 }, { 0, 0, 0, 0, 3 }, { G5, 0xC2, 2, 0, 5 }, { C6, 0xD3, 2, 0, 20 } };
-static const Step s_start2[] = { { E4, 0x82, 1, 0, 6 }, { G4, 0x82, 1, 0, 6 }, { C5, 0x82, 1, 0, 6 }, { E5, 0x82, 1, 0, 6 }, { 0, 0, 0, 0, 3 }, { E5, 0x82, 1, 0, 5 }, { G5, 0x93, 1, 0, 20 } };
-static const Step s_clear[] = { { C5, 0xD2, 2, 0, 5 }, { E5, 0xD2, 2, 0, 5 }, { G5, 0xD2, 2, 0, 5 }, { C6, 0xD2, 2, 0, 5 }, { E6, 0xD2, 2, 0, 5 }, { G6, 0xD2, 2, 0, 5 }, { C7, 0xD2, 2, 0, 10 }, { G6, 0xC2, 2, 0, 5 }, { C7, 0xD4, 2, 0, 30 } };
-static const Step s_clear2[] = { { E4, 0x92, 1, 0, 5 }, { G4, 0x92, 1, 0, 5 }, { C5, 0x92, 1, 0, 5 }, { E5, 0x92, 1, 0, 5 }, { G5, 0x92, 1, 0, 5 }, { C6, 0x92, 1, 0, 5 }, { E6, 0x92, 1, 0, 10 }, { D6, 0x92, 1, 0, 5 }, { E6, 0x94, 1, 0, 30 } };
-static const Step s_over[] = { { G4, 0xD3, 2, 0, 14 }, { E4, 0xD3, 2, 0, 14 }, { C4, 0xD3, 2, 0, 14 }, { A3, 0xD3, 2, 0, 14 }, { G3, 0xD5, 2, 0, 46 } };
-static const Step s_over2[] = { { E4, 0x93, 0, 0, 14 }, { C4, 0x93, 0, 0, 14 }, { A3, 0x93, 0, 0, 14 }, { E3, 0x93, 0, 0, 14 }, { D3, 0x95, 0, 0, 46 } };
-static const Step s_win[] = { { C5, 0xD2, 2, 0, 8 }, { C5, 0xD2, 2, 0, 4 }, { C5, 0xD2, 2, 0, 4 }, { E5, 0xD2, 2, 0, 8 }, { G5, 0xD2, 2, 0, 8 }, { C6, 0xD2, 2, 0, 12 }, { A5, 0xD2, 2, 0, 6 }, { B5, 0xD2, 2, 0, 6 }, { C6, 0xD2, 2, 0, 8 }, { E6, 0xD2, 2, 0, 8 }, { G6, 0xD2, 2, 0, 8 }, { C7, 0xD5, 2, 0, 50 } };
-static const Step s_win2[] = { { E4, 0x92, 1, 0, 8 }, { E4, 0x92, 1, 0, 4 }, { E4, 0x92, 1, 0, 4 }, { G4, 0x92, 1, 0, 8 }, { C5, 0x92, 1, 0, 8 }, { E5, 0x92, 1, 0, 12 }, { F5, 0x92, 1, 0, 6 }, { G5, 0x92, 1, 0, 6 }, { G5, 0x92, 1, 0, 8 }, { C6, 0x92, 1, 0, 8 }, { E6, 0x92, 1, 0, 8 }, { G6, 0x95, 1, 0, 50 } };
-static const Step s_move[] = { { C6, 0x61, 1, 0, 2 } };
-static const Step s_select[] = { { C5, 0xA1, 2, 0, 3 }, { G5, 0xA1, 2, 0, 3 }, { C6, 0xA2, 2, 0, 7 } };
-static const Step s_pause[] = { { E5, 0xA1, 2, 0, 4 }, { A4, 0xA1, 2, 0, 4 }, { E5, 0xA1, 2, 0, 4 }, { A4, 0xA2, 2, 0, 8 } };
-
-static const Step s_portal[] = { { C6, 0x91, 1, SWEEP_DOWN(1, 2), 5 }, { C4, 0xA1, 1, SWEEP_UP(1, 2), 7 } };
-static const Step s_mirror[] = { { E7, 0x91, 1, 0, 2 }, { C8, 0x61, 1, 0, 3 } };
-static const Step s_regen[] = { { G4, 0xF0, 0, 0, 2 }, { C5, 0xF0, 0, 0, 2 }, { E5, 0x80, 0, 0, 3 } };
-static const Step s_shielded[] = { { C3, 0xC1, 3, 0, 3 }, { G6, 0x51, 0, 0, 3 } };
-static const Step s_split[] = { { G5, 0x91, 1, 0, 2 }, { D6, 0x71, 1, 0, 2 } };
-static const Step s_card[] = { { G4, 0xB2, 2, 0, 3 }, { D5, 0x92, 2, 0, 6 } };
-static const Step s_synergy[] = { { C5, 0xD2, 2, 0, 4 }, { G5, 0xD2, 2, 0, 4 }, { C6, 0xD2, 2, 0, 4 }, { E6, 0xD2, 2, 0, 4 }, { G6, 0xD3, 2, 0, 14 } };
-static const Step s_synergy2[] = { { E4, 0x92, 1, 0, 4 }, { C5, 0x92, 1, 0, 4 }, { E5, 0x92, 1, 0, 4 }, { G5, 0x92, 1, 0, 4 }, { C6, 0x93, 1, 0, 14 } };
-static const Step s_combo[] = { { C5, 0xA1, 1, 0, 3 }, { G5, 0xA1, 1, 0, 3 }, { C6, 0xA2, 1, 0, 6 } };
-static const Step s_gen_down[] = { { C6, 0xD2, 2, SWEEP_DOWN(2, 3), 18 } };
-static const Step s_gen_down_n[] = { { NOISE(3, 2), 0xC2, 0, 0, 12 } };
-
-static const Track none = { 0, 0, 0, 0 };
-static const Track tracks[SFX_COUNT][2] = {
-    [SFX_BRICK]    = { TRACK(0, 2, s_brick), none },
-    [SFX_PADDLE]   = { TRACK(1, 2, s_paddle), none },
-    [SFX_WALL]     = { TRACK(1, 1, s_wall), none },
-    [SFX_HARD]     = { TRACK(1, 2, s_hard), TRACK(3, 1, s_hard_n) },
-    [SFX_GOLD]     = { TRACK(1, 2, s_gold), none },
-    [SFX_EXPLODE]  = { TRACK(3, 3, s_explode_n), TRACK(1, 3, s_explode) },
-    [SFX_SHOT]     = { TRACK(1, 2, s_shot), none },
-    [SFX_LAUNCH]   = { TRACK(0, 2, s_launch), none },
-    [SFX_CATCH]    = { TRACK(2, 2, s_catch), none },
-    [SFX_SHIELD]   = { TRACK(2, 3, s_shield), none },
-    [SFX_LOST]     = { TRACK(0, 6, s_lost), TRACK(3, 4, s_lost_n) },
-    [SFX_GOOD]     = { TRACK(0, 4, s_good), TRACK(1, 4, s_good2) },
-    [SFX_BAD]      = { TRACK(0, 4, s_bad), TRACK(1, 4, s_bad2) },
-    [SFX_EXPAND]   = { TRACK(0, 4, s_expand), none },
-    [SFX_SHRINK]   = { TRACK(0, 4, s_shrink), none },
-    [SFX_MULTI]    = { TRACK(0, 4, s_multi), none },
-    [SFX_LIFE]     = { TRACK(0, 5, s_life), TRACK(1, 5, s_life2) },
-    [SFX_POWER]    = { TRACK(0, 4, s_power), TRACK(3, 2, s_power_n) },
-    [SFX_TICK]     = { TRACK(2, 1, s_tick), none },
-    [SFX_START]    = { TRACK(0, 6, s_start), TRACK(1, 6, s_start2) },
-    [SFX_CLEAR]    = { TRACK(0, 7, s_clear), TRACK(1, 7, s_clear2) },
-    [SFX_GAMEOVER] = { TRACK(0, 7, s_over), TRACK(1, 7, s_over2) },
-    [SFX_WIN]      = { TRACK(0, 7, s_win), TRACK(1, 7, s_win2) },
-    [SFX_MOVE]     = { TRACK(1, 1, s_move), none },
-    [SFX_SELECT]   = { TRACK(0, 3, s_select), none },
-    [SFX_PAUSE]    = { TRACK(0, 8, s_pause), none },
-    [SFX_PORTAL]   = { TRACK(1, 3, s_portal), none },
-    [SFX_MIRROR]   = { TRACK(1, 2, s_mirror), none },
-    [SFX_REGEN]    = { TRACK(2, 2, s_regen), none },
-    [SFX_SHIELDED] = { TRACK(1, 2, s_shielded), none },
-    [SFX_SPLIT]    = { TRACK(1, 2, s_split), none },
-    [SFX_CARD]     = { TRACK(1, 5, s_card), none },
-    [SFX_SYNERGY]  = { TRACK(0, 7, s_synergy), TRACK(1, 7, s_synergy2) },
-    [SFX_COMBO]    = { TRACK(1, 3, s_combo), none },
-    [SFX_GEN_DOWN] = { TRACK(1, 4, s_gen_down), TRACK(3, 3, s_gen_down_n) },
-};
-
-/* The brick chime climbs a major pentatonic scale as the combo grows. */
+/* pitch steps of the brick sound as a combo builds: a major pentatonic scale */
 static const u8 combo_scale[] = { 0, 2, 4, 7, 9, 12, 14, 16, 19, 21, 24 };
 
-static struct {
-    const Track *track;
-    u8 step, timer, transpose;
-} chan[4];
-
-static void silence(int ch) {
-    switch (ch) {
-    case 0: REG_SOUND1CNT_H = 0; REG_SOUND1CNT_X = 0x8000; break;
-    case 1: REG_SOUND2CNT_L = 0; REG_SOUND2CNT_H = 0x8000; break;
-    case 2: REG_SOUND3CNT_H = 0; break;
-    case 3: REG_SOUND4CNT_L = 0; REG_SOUND4CNT_H = 0x8000; break;
+HOT static void mix(s8 *out) {
+    int live = 0;
+    if (mus && mus_vol) {                         /* the music goes down first */
+        const s8 *d = mus;
+        u32 pos = mus_pos, end = mus_end, step = mus_step;
+        int vol = mus_vol;
+        for (int i = 0; i < FRAME; i++) {
+            acc[i] = d[pos >> 12] * vol;
+            pos += step;
+            if (pos >= end) pos -= end;
+        }
+        mus_pos = pos;
+        live = 1;
+    } else {
+        for (int i = 0; i < FRAME; i++) acc[i] = 0;
     }
-}
-
-static void start_step(int ch) {
-    const Step *s = &chan[ch].track->steps[chan[ch].step];
-    chan[ch].timer = s->frames;
-    if (s->env == 0 || (ch != 3 && s->note == 0)) {
-        silence(ch);
+    for (int v = 0; v < VOICES; v++) {
+        Voice *vc = &voices[v];
+        const s8 *d = vc->data;
+        if (!d) continue;
+        u32 pos = vc->pos, end = vc->end, step = vc->step;
+        int i = 0;
+        if (step == 4096) {                       /* the usual case: no resampling */
+            const s8 *p = d + (pos >> 12);
+            int count = (end - pos) >> 12;
+            if (count > FRAME) count = FRAME;
+            for (; i < count; i++) acc[i] += p[i] << 6;
+            pos += (u32)count << 12;
+        } else {
+            for (; i < FRAME && pos < end; i++, pos += step) acc[i] += d[pos >> 12] << 6;
+        }
+        vc->pos = pos;
+        if (vc->age < 0xFFFF) vc->age++;
+        if (pos >= end) vc->data = 0;
+        live = 1;
+    }
+    if (!live) {
+        for (int i = 0; i < FRAME; i++) out[i] = 0;
         return;
     }
-    int note = s->note + chan[ch].transpose - NOTE_BASE;
-    if (note > 73) note = 73;
-    u16 freq = ch == 3 ? 0 : note_reg[note];
-    switch (ch) {
-    case 0:
-        REG_SOUND1CNT_L = s->sweep ? s->sweep : 0x0008;
-        REG_SOUND1CNT_H = s->duty << 6 | s->env << 8;
-        REG_SOUND1CNT_X = 0x8000 | freq;
-        break;
-    case 1:
-        REG_SOUND2CNT_L = s->duty << 6 | s->env << 8;
-        REG_SOUND2CNT_H = 0x8000 | freq;
-        break;
-    case 2:
-        REG_SOUND3CNT_H = (s->env >> 4) >= 12 ? 0x2000 : 0x4000;   /* 100% or 50% */
-        REG_SOUND3CNT_X = 0x8000 | freq;
-        break;
-    case 3:
-        REG_SOUND4CNT_L = s->env << 8;
-        REG_SOUND4CNT_H = 0x8000 | s->note;
-        break;
+    for (int i = 0; i < FRAME; i++) {
+        int s = (acc[i] * 3) >> 8;                /* headroom for a few voices at once */
+        if (s > 127) s = 127;
+        if (s < -128) s = -128;
+        out[i] = s;
     }
 }
 
 void sfx_init(void) {
-    REG_SOUNDCNT_X = 0x0080;          /* master enable, must come first */
-    REG_SOUNDCNT_L = 0xFF77;          /* all four channels, both sides, full volume */
-    REG_SOUNDCNT_H = 0x0002;          /* PSG at 100% */
-    /* Wave channel: two cycles of a soft triangle, so it shares the note table
-     * with the square channels. Writes land in the bank that is not selected,
-     * so select bank 1, fill bank 0, then play from bank 0. */
-    REG_SOUND3CNT_L = 0x0040;
-    REG_WAVE_RAM(0) = 0xCE8A4602;
-    REG_WAVE_RAM(1) = 0x3175B9FD;
-    REG_WAVE_RAM(2) = 0xCE8A4602;
-    REG_WAVE_RAM(3) = 0x3175B9FD;
-    REG_SOUND3CNT_L = 0x0080;
-    for (int i = 0; i < 4; i++) chan[i].track = 0;
+    for (int v = 0; v < VOICES; v++) voices[v].data = 0;
+    for (int i = 0; i < FRAME; i++) frames[0][i] = frames[1][i] = 0;
+    snd_flip = (u32)frames[0] ^ (u32)frames[1];
+
+    REG_SOUNDCNT_X = 0x0080;                      /* master enable, must come first */
+    REG_SOUNDCNT_L = 0;                           /* the four tone channels stay off */
+    REG_SOUNDCNT_H = 0x0B04;                      /* Direct Sound A: full volume, both sides, timer 0, clear FIFO */
+
+    /* Start a few lines into vblank, so the FIFO's refills (every 16 samples,
+     * 19 per frame) never coincide with the buffer swap at the start of vblank. */
+    while (REG_VCOUNT != 160) {}
+    while (REG_VCOUNT != 166) {}
+    REG_DMA1CNT_H = 0;
+    REG_DMA1SAD = (u32)frames[0];
+    REG_DMA1DAD = (u32)&REG_FIFO_A;
+    REG_DMA1CNT_H = 0xB640;                       /* on FIFO request, 32 bit, repeat, fixed destination */
+    REG_TM0CNT_L = 65536 - 16777216 / SND_RATE;
+    REG_TM0CNT_H = 0x0080;
+    snd_next = frames[1];
 }
 
-void sfx_stop_all(void) {
-    for (int i = 0; i < 4; i++) {
-        chan[i].track = 0;
-        silence(i);
+/* Once per frame, right after vblank: fill the buffer that plays next. */
+void sfx_update(void) {
+    tick++;
+    /* music: fade out, change track, fade in; glide to the wanted speed */
+    int want = (mus_next == mus_track && mus_on) ? mus_want_vol : 0;
+    if (mus_vol < want) mus_vol++;
+    else if (mus_vol > want) mus_vol = mus_vol > 2 ? mus_vol - 2 : 0;
+    if (!mus_vol && mus_next != mus_track) {
+        mus_track = mus_next;
+        mus = mus_track < 0 ? 0 : mus_data + mus_table[mus_track].offset;
+        mus_end = mus_track < 0 ? 0 : mus_table[mus_track].length << 12;
+        mus_pos = 0;
     }
+    if (mus_step < mus_want_step) mus_step += 64;
+    else if (mus_step > mus_want_step) mus_step -= 64;
+    mix(snd_next);
 }
 
 void sfx_play(int id, int param) {
-    int transpose = 0;
-    if (id == SFX_BRICK) {
-        if (param > 10) param = 10;
-        transpose = combo_scale[param];
-    } else if (id == SFX_TICK || id == SFX_CARD || id == SFX_COMBO) {
-        transpose = param;
-    }
-    for (int t = 0; t < 2; t++) {
-        const Track *tr = &tracks[id][t];
-        if (!tr->count) continue;
-        int ch = tr->channel;
-        if (chan[ch].track && chan[ch].track->priority > tr->priority) continue;
-        chan[ch].track = tr;
-        chan[ch].step = 0;
-        chan[ch].transpose = transpose;
-        start_step(ch);
-    }
-}
+    const Sound *snd = &snd_table[id];
+    int semis = 0;
+    if (id == SFX_BRICK) semis = combo_scale[param > 10 ? 10 : param];
+    else if (id == SFX_TICK || id == SFX_CARD || id == SFX_COMBO) semis = param > 24 ? 24 : param;
 
-void sfx_update(void) {
-    for (int ch = 0; ch < 4; ch++) {
-        if (!chan[ch].track) continue;
-        if (--chan[ch].timer) continue;
-        if (++chan[ch].step < chan[ch].track->count) {
-            start_step(ch);
-        } else {
-            chan[ch].track = 0;
-            silence(ch);
+    /* forty balls can ask for the same sound many times a frame: once is enough */
+    if (started[id] == tick) return;
+    started[id] = tick;
+
+    Voice *pick = 0, *same = 0;
+    int copies = 0;
+    for (int v = 0; v < VOICES; v++) {
+        Voice *vc = &voices[v];
+        if (!vc->data) { if (!pick) pick = vc; continue; }
+        if (vc->id == id) {
+            copies++;
+            if (!same || vc->age > same->age) same = vc;
         }
     }
+    if (copies >= 2) pick = same;                 /* at most two of a kind: restart the older */
+    if (!pick) {                                  /* all busy: take the least important, oldest voice */
+        for (int v = 0; v < VOICES; v++) {
+            Voice *vc = &voices[v];
+            if (!pick || vc->priority < pick->priority ||
+                (vc->priority == pick->priority && vc->age > pick->age)) pick = vc;
+        }
+        if (pick->priority > snd->priority) return;
+    }
+    pick->data = 0;                               /* never let the mixer see it half set up */
+    pick->pos = 0;
+    pick->end = snd->length << 12;
+    pick->step = snd_pitch[semis];
+    pick->id = id;
+    pick->priority = snd->priority;
+    pick->age = 0;
+    pick->data = snd_data + snd->offset;
+}
+
+void sfx_stop_all(void) {
+    for (int v = 0; v < VOICES; v++) voices[v].data = 0;
+}
+
+/* ------------------------------------------------------------------- music */
+void music_play(int track) {      /* -1 fades it out */
+    mus_next = track;
+}
+
+void music_volume(int percent) {  /* glides there */
+    mus_want_vol = MUS_FULL * percent / 100;
+}
+
+void music_speed(int percent) {   /* glides there; multiples of 1/64 only */
+    mus_want_step = (4096 * percent / 100) & ~63;
+}
+
+void music_enable(int on) {
+    mus_on = on;
 }
