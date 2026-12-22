@@ -42,6 +42,7 @@ enum {
     SFX_GEN_DOWN,     /* shield generator destroyed */
     SFX_SLOWMO,
     SFX_FINALE,       /* the last brick of a stage */
+    SFX_SNIPE,        /* a sniper block fires */
     SFX_COUNT
 };
 

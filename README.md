@@ -1,6 +1,6 @@
 # GBANOID
 
-A modern brick breaker for the Game Boy Advance: 50 stages, 19 capsules, portals,
+A modern brick breaker for the Game Boy Advance: a 35-stage campaign, 50 classic stages, 19 capsules, portals,
 mirrors and magnets, and a deck of 22 mutators that reshuffles the rules before
 every stage. Written from scratch in plain C with no SDK, engine or libraries.
 
@@ -37,9 +37,9 @@ Download `gbanoid.gba` from the
 | --- | --- |
 | D-pad left/right | move the paddle |
 | B | slow motion for two seconds: everything crawls except your paddle. 10 charges per life, shown next to the hourglass. With a ball held on the paddle, B throws it instead |
-| L / R | fire the left / right laser gun (when you have the laser) |
+| L / R | before a serve: turn the aim (the dotted line shows the ball's path). In play: fire the left / right laser gun (when you have the laser) |
 | START | pause and list the active mutators (SELECT while paused quits to the title) |
-| Title screen | up/down picks a menu line; left/right changes the starting stage (1-50, hold to run through) or turns mutators and music on/off |
+| Title screen | up/down picks a menu line; left/right switches between campaign and classic mode, changes the starting stage (hold to run through), or turns mutators and music on/off |
 
 ## How it plays
 
@@ -66,6 +66,28 @@ Special blocks:
 - **Magnet** - bends the path of balls passing nearby, with rings showing its
   field while it pulls. Two hits.
 - **Hidden** - only visible while a ball is close.
+- **Sniper** - when nothing stands between it and a ball, it takes aim (a dotted
+  red line that turns white as it locks on) and fires. A hit knocks the ball
+  on to the bullet's course. Catch the bullet on the paddle and it bounces back
+  like a ball, and wrecks the brick it lands on.
+
+## Campaign
+
+Seven worlds of five stages each, every world built around one family of blocks
+and getting harder from 1 to 5. All of them also carry some of the first
+world's set.
+
+| World | Blocks |
+| --- | --- |
+| 1 Gold standard | silver, steel, gold, TNT, hidden |
+| 2 Mirrors | from a few to a hall of mirrors, never in the bottom layer |
+| 3 Heavy rain | a vault of gold with a few doors and gold partitions inside; every serve is three balls and dividers pour down |
+| 4 Cyberpunk | regenerators, shield generators, portals |
+| 5 Magnets | more magnets every stage |
+| 6 Hitman | snipers and TNT |
+| 7 Hard mode | everything at once |
+
+Classic mode is the original run of 50 stages; snipers turn up from stage 40.
 
 ## Capsules
 
@@ -165,7 +187,7 @@ makes a single BIOS call (wait for vertical blank).
 | `tools/music.py` | composes and renders the five music loops with the same instruments (`python3 tools/music.py build --wav out` writes them as .wav) |
 | `src/crt0.s`, `gba.ld`, `src/gba.h` | startup code, linker script, hardware registers |
 | `levels.txt` | stages 1-10 as ASCII grids (the legend is at the top of the file) |
-| `tools/gen.py` | draws all pixel art and palettes in code, and generates stages 11-50 from a fixed seed |
+| `tools/gen.py` | draws all pixel art and palettes in code, and generates stages 11-50 and the campaign from fixed seeds |
 | `tools/icons.py` | the mutator pictures and the slot machine, drawn with a few shape primitives (`python3 tools/icons.py out.ppm` writes a preview) |
 | `tools/gbafix.py` | writes the cartridge header |
 

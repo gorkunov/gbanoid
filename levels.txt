@@ -12,8 +12,9 @@
 #   / \      mirrors: turn the ball through 90 degrees, unbreakable
 #   M        magnet: bends the path of balls nearby
 #   ?        hidden brick: visible only while a ball is close
+#   Z        sniper: with a clear line of sight it shoots at the ball
 #
-# These are stages 1-10; tools/gen.py generates stages 11-50.
+# These are stages 1-10; tools/gen.py generates stages 11-50 and the campaign.
 # The build fails if a level has a breakable brick that cannot be reached.
 
 @ FIRST LIGHT

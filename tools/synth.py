@@ -446,6 +446,16 @@ def s_slowmo():
     return reverb(mix(fade(swirl, 0.01, 0.2), (air, 0, 0.35)), 0.45, 0.35, 1.4)
 
 
+def s_snipe():
+    """A sniper's shot: a dry crack, a falling whine, a long tail."""
+    sec = 0.5
+    crack = decay(highpass(noise(0.05, 81), 2200), 0.012, 0.0003)
+    body = decay(lowpass(noise(0.2, 82), sweep(4200, 500, 0.2)), 0.05, 0.0005)
+    whine = decay(osc(sweep(2600, 500, sec, 0.45), sec, 'tri'), 0.12, 0.002)
+    thud = decay(osc(sweep(190, 60, 0.12), 0.12), 0.05)
+    return reverb(drive(mix((crack, 0, 1.0), (body, 0, 0.9), (whine, 0.005, 0.4), (thud, 0, 0.8)), 1.6), 0.4, 0.4, 1.3)
+
+
 # (name, priority, loudness, function); the order matches the enum in src/sfx.h
 SOUNDS = [
     ('BRICK', 1, 0.55, s_brick), ('PADDLE', 1, 0.60, s_paddle), ('WALL', 0, 0.30, s_wall),
@@ -460,7 +470,7 @@ SOUNDS = [
     ('MIRROR', 1, 0.45, s_mirror), ('REGEN', 1, 0.45, s_regen), ('SHIELDED', 1, 0.45, s_shielded),
     ('SPLIT', 1, 0.45, s_split), ('CARD', 2, 0.60, s_card), ('SYNERGY', 3, 0.70, s_synergy),
     ('COMBO', 2, 0.65, s_combo), ('GEN_DOWN', 2, 0.80, s_gen_down), ('SLOWMO', 2, 0.60, s_slowmo),
-    ('FINALE', 3, 0.90, s_finale),
+    ('FINALE', 3, 0.90, s_finale), ('SNIPE', 2, 0.70, s_snipe),
 ]
 
 

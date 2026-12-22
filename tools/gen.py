@@ -296,6 +296,21 @@ def brick(style):
                     cv[y][x] = 11 if (x + y) % 2 == 0 else 0
                 else:
                     cv[y][x] = 10 if (x + y) % 2 == 0 else 9
+    elif style == 'sniper':
+        # special palette: 1 dark, 2-4 reds, 8 white, 9-11 greys
+        cv = canvas(16, 8)
+        for y in range(7):
+            for x in range(15):
+                if y in (0, 6) and x in (0, 14):
+                    continue
+                cv[y][x] = 11 if y == 0 else (1 if y == 6 or x in (0, 14) else (10 if y < 3 else 9))
+        for x in range(2, 13):                    # cross hairs
+            cv[3][x] = 1
+        for y in range(1, 6):
+            cv[y][7] = 1
+        for (x, y, v) in ((6, 2, 2), (7, 2, 3), (8, 2, 2), (6, 3, 3), (7, 3, 8), (8, 3, 3), (6, 4, 2), (7, 4, 3), (8, 4, 2),
+                          (5, 3, 2), (9, 3, 2), (2, 3, 3), (12, 3, 3)):
+            cv[y][x] = v                          # the red eye
     elif style == 'over_shield':
         cv = canvas(16, 8)
         for y in range(7):
@@ -647,8 +662,9 @@ PARTICLE_PAL = BRICK_COLOURS + [
 
 # ------------------------------------------------------------------- levels
 CELL = {'.': 0, 'R': 1, 'O': 2, 'Y': 3, 'G': 4, 'C': 5, 'B': 6, 'P': 7, 's': 8, 'S': 9, '#': 10, 'X': 11,
-        '1': 12, '2': 13, '+': 14, 'W': 15, '/': 16, '\\': 17, 'M': 18, '?': 19}
+        '1': 12, '2': 13, '+': 14, 'W': 15, '/': 16, '\\': 17, 'M': 18, '?': 19, 'Z': 20}
 GOLD_T, TNT_T, PORTAL_A, PORTAL_B, REGEN_T, GEN_T, MIRROR_F, MIRROR_B, MAGNET_T, HIDDEN_T = range(10, 20)
+SNIPER_T = 20
 FIXED = (GOLD_T, PORTAL_A, PORTAL_B, MIRROR_F, MIRROR_B)      # can never be destroyed
 SHIELD_RANGE = 2                                              # generator reach, in cells
 
@@ -852,6 +868,14 @@ def generate_level(index, attempt):
             scatter(REGEN_T, rng.randint(1, 2), True)
         elif f == 'gen':
             scatter(GEN_T, 1 if index < 30 else rng.randint(1, 2), True)
+    if index >= 39:                               # stages 40-50: snipers too, in place of plain bricks
+        own = random.Random(index * 31 + attempt)             # its own dice, so the rest of the stage is as before
+        pool = sorted((p for p in cells(True) if 1 <= g[p[1]][p[0]] <= 9), key=lambda p: -p[1])
+        low, rest = pool[:6], pool[6:]
+        own.shuffle(low)
+        own.shuffle(rest)
+        for (c, r) in low[:1] + rest[:1 if index < 45 else 2]:
+            put(c, r, SNIPER_T)
     return g
 
 
@@ -874,11 +898,146 @@ def generated_levels(first, count):
     return out
 
 
+# ---------------------------------------------------------------- campaign
+# Seven worlds of five levels, each built around one family of blocks. Every
+# world also carries some of the first one's set: silver, steel, gold, TNT, hidden.
+WORLD_LEVELS = 5
+WORLDS = ['GOLD STANDARD', 'MIRRORS', 'HEAVY RAIN', 'CYBERPUNK', 'MAGNETS', 'HITMAN', 'HARD MODE']
+W_GOLD, W_MIRRORS, W_RAIN, W_CYBER, W_MAGNETS, W_HITMAN, W_HARD = range(7)
+
+
+def campaign_level(world, n, attempt):
+    rng = random.Random(world * 1009 + n * 97 + attempt * 104729 + 5)
+    d = n / (WORLD_LEVELS - 1.0)
+    hard = world == W_HARD
+    if world == W_RAIN:
+        return rain_level(n, rng)
+    share = 1.0 if world == 0 else (0.7 if hard else 0.45)      # how much of the gold standard set
+    h = min(10, 6 + n + (1 if hard else 0))
+    kind = SHAPES[(world * 5 + n * 3 + attempt) % len(SHAPES)]
+    k, mode = rng.randint(0, 9), rng.randint(0, 4)
+    g = [[0] * COLS for _ in range(ROWS)]
+
+    def put(c, r, v):
+        g[r][c] = v
+        g[r][COLS - 1 - c] = {MIRROR_F: MIRROR_B, MIRROR_B: MIRROR_F}.get(v, v)
+
+    for r in range(1, h + 1):
+        for c in range(HALF):
+            if shape(kind, c, r, h, k):
+                v = colour(mode, c, r, k)
+                roll = rng.random()
+                if roll < (0.03 + 0.12 * d) * share:
+                    v = 9
+                elif roll < (0.03 + 0.12 * d) * share + (0.08 + 0.24 * d) * share:
+                    v = 8
+                put(c, r, v)
+
+    def cells(filled, plain=False):
+        out = [(c, r) for r in range(1, h + 2) for c in range(HALF) if bool(g[r][c]) == filled and r < ROWS - 2]
+        if plain:
+            out = [p for p in out if 1 <= g[p[1]][p[0]] <= 9]
+        rng.shuffle(out)
+        return out
+
+    def scatter(v, count, where):
+        """where: 'brick' replaces plain bricks, 'gap' fills holes, 'any' prefers holes."""
+        pool = cells(True, True) if where == 'brick' else cells(False)
+        if where == 'any':
+            pool += cells(True, True)
+        for (c, r) in pool[:count]:
+            put(c, r, v)
+
+    pick = lambda table: table[n]
+    # the gold standard set
+    scatter(TNT_T, pick([1, 2, 3, 3, 4]) if world == 0 else pick([1, 1, 1, 2, 2]), 'brick')
+    scatter(GOLD_T, pick([0, 1, 2, 2, 3]) if world == 0 else pick([0, 0, 1, 1, 1]), 'any' if rng.random() < 0.5 else 'brick')
+    frac = pick([0, 0.10, 0.18, 0.26, 0.34]) if world == 0 else pick([0, 0, 0.05, 0.08, 0.12])
+    pool = [p for p in cells(True, True) if g[p[1]][p[0]] <= 7]
+    for (c, r) in pool[:int(len(pool) * frac)]:
+        put(c, r, HIDDEN_T)
+
+    if world == W_MIRRORS or hard:                # mirrors: from a few to a hall of them
+        # never in the bottom layer of the wall or below it: the ball must get in first
+        bottom = max(r for r in range(ROWS) if any(g[r]))
+        pool = [p for p in cells(False) if 2 <= p[1] < bottom] + [p for p in cells(True, True) if p[1] < bottom]
+        for (c, r) in pool[:pick([2, 4, 7, 11, 16]) if world == W_MIRRORS else 1 + n // 2]:
+            put(c, r, rng.choice([MIRROR_F, MIRROR_B]))
+    if world == W_CYBER or hard:                  # regenerators, shield generators, portals
+        scatter(REGEN_T, pick([1, 1, 2, 2, 3]) if world == W_CYBER else 1, 'brick')
+        scatter(GEN_T, pick([0, 1, 1, 2, 2]) if world == W_CYBER else (1 if n >= 2 else 0), 'brick')
+        if world == W_CYBER or n >= 1:
+            scatter(PORTAL_A, 1, 'gap')
+        if (world == W_CYBER and n >= 3) or (hard and n >= 4):
+            scatter(PORTAL_B, 1, 'gap')
+    if world == W_MAGNETS or hard:                # magnets
+        scatter(MAGNET_T, pick([1, 2, 3, 4, 6]) if world == W_MAGNETS else 1 + n // 2, 'any' if rng.random() < 0.5 else 'brick')
+    if world == W_HITMAN or hard:                 # snipers and powder
+        count = pick([1, 1, 2, 3, 4]) if world == W_HITMAN else 1 + n // 2
+        low = sorted(cells(True, True), key=lambda p: -p[1])[:6]       # the first one sits low, with a clear view
+        rng.shuffle(low)
+        for (c, r) in low[:1]:
+            put(c, r, SNIPER_T)
+        scatter(SNIPER_T, count - 1, 'brick')
+        if world == W_HITMAN:
+            scatter(TNT_T, pick([1, 2, 3, 4, 5]), 'brick')
+    return g
+
+
+def rain_level(n, rng):
+    """Heavy rain: a vault of gold. Gold all round with a few doors in the
+    floor, bricks packed inside, and gold partitions that keep the balls that
+    get in bouncing around in there."""
+    g = [[0] * COLS for _ in range(ROWS)]
+
+    def put(c, r, v):
+        g[r][c] = v
+        g[r][COLS - 1 - c] = v
+
+    bottom = [8, 8, 9, 9, 10][n]                  # the vault is rows 1..bottom, the full width
+    k = rng.randint(0, 6)
+    for r in range(1, bottom + 1):
+        for c in range(HALF):
+            if r in (1, bottom) or c == 0:
+                put(c, r, GOLD_T)
+            else:                                 # cool colours: nothing that reads as gold
+                put(c, r, 8 if rng.random() < 0.05 + 0.04 * n else (4, 5, 6, 7, 1)[(r // 2 + c // 2 + k) % 5])
+    for r in ([5], [4, 6], [4, 6], [3, 5, 7], [3, 5, 7])[n]:      # partitions, each with a few bricked-up gaps
+        gaps = rng.sample(range(1, HALF), [3, 3, 2, 2, 2][n])
+        for c in range(1, HALF):
+            if c not in gaps:
+                put(c, r, GOLD_T)
+    inside = [(c, r) for r in range(2, bottom) for c in range(1, HALF) if g[r][c] != GOLD_T]
+    rng.shuffle(inside)
+    for (c, r) in inside[:[0, 0, 1, 2, 3][n]]:    # pillars
+        put(c, r, GOLD_T)
+    for (c, r) in inside[4:5 + n // 2]:
+        put(c, r, TNT_T)
+    for c in rng.sample(range(1, HALF), [3, 3, 2, 2, 1][n]):      # the doors
+        put(c, bottom, 0)
+    return g
+
+
+def campaign_levels():
+    out = []
+    for world, name in enumerate(WORLDS):
+        for n in range(WORLD_LEVELS):
+            for attempt in range(300):
+                g = campaign_level(world, n, attempt)
+                if validate(g) is None and sum(1 for row in g for v in row if v and v not in FIXED) >= 30:
+                    break
+            else:
+                sys.exit('levels: could not build %s %d' % (name, n + 1))
+            out.append((name, g))
+    return out
+
+
 # --------------------------------------------------------------------- main
 def main():
     levels_path, out_dir = sys.argv[1], sys.argv[2]
     levels = load_levels(levels_path)
     levels += generated_levels(len(levels), TOTAL_LEVELS - len(levels))
+    levels += campaign_levels()
     c, h = [], []
     defs = {}
 
@@ -890,7 +1049,7 @@ def main():
                         ('STEEL', 'steel0'), ('STEEL_1', 'steel1'), ('STEEL_2', 'steel2'),
                         ('GOLD', 'gold'), ('TNT', 'tnt'), ('PORTAL_A', 'portal_a'), ('PORTAL_B', 'portal_b'),
                         ('REGEN', 'regen'), ('GEN', 'gen'), ('MIRROR_F', 'mirror_f'), ('MIRROR_B', 'mirror_b'),
-                        ('MAGNET', 'magnet'), ('HIDDEN', 'hidden'), ('OVER_SHIELD', 'over_shield'),
+                        ('MAGNET', 'magnet'), ('HIDDEN', 'hidden'), ('SNIPER', 'sniper'), ('OVER_SHIELD', 'over_shield'),
                         ('OVER_ARMOUR', 'over_armour')):
         bg.add_canvas('T_' + name, brick(style))
     for name, kind in (('WALL_V', 'v'), ('WALL_VJ', 'vj'), ('WALL_H', 'h'), ('WALL_HJ', 'hj'), ('WALL_C', 'c')):
@@ -1008,6 +1167,8 @@ def main():
         if 1 <= y <= 5:
             shot[y][2] = shot[y][5] = 1          # a red glow either side of the bolt
     ob.add_canvas('O_SHOT', shot)
+    bullet = ["........", "..1221..", ".123321.", ".233332.", ".233332.", ".123321.", "..1221..", "........"]
+    ob.add_canvas('O_BULLET', [[int(ch) if ch != '.' else 0 for ch in row] for row in bullet])     # a sniper's shot
     # the flash where a ball strikes something: three 16x16 frames, shot palette (1 red, 2 yellow, 3 white)
     for f, (r0, r1, core) in enumerate(((0, 4, 3), (2, 6, 2), (5, 7.6, 0))):
         cv = canvas(16, 16)
@@ -1112,6 +1273,10 @@ def main():
 
     # ---- levels
     defs['NUM_LEVELS'] = len(levels)
+    defs['NUM_CLASSIC'] = TOTAL_LEVELS
+    defs['NUM_CAMPAIGN'] = len(levels) - TOTAL_LEVELS
+    defs['WORLD_LEVELS'] = WORLD_LEVELS
+    defs['W_RAIN'] = W_RAIN
     c.append(c_array('u8', 'level_bricks', [v for _, rows in levels for row in rows for v in row], '%2d', COLS))
     c.append('const char *const level_names[%d] = {\n%s\n};\n' %
              (len(levels), '\n'.join('    "%s",' % name for name, _ in levels)))
