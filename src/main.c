@@ -25,7 +25,7 @@
 #define FIELD_TILES 28            /* playfield width in tiles, between the walls */
 #define HUD_X 20                  /* lives and score sit in the top wall, right corner */
 #define HUD_L (HUD_X - 5)          /* left end of the readout: slow-mo charges */
-#define VERSION "V1.7"
+#define VERSION "V1.8"
 #define FOCUS_USES 10              /* slow-mo charges per life */
 #define FOCUS_TIME 120            /* frames one charge lasts */
 #define START_LIVES 5
@@ -53,16 +53,16 @@ static int is_fixed(int t) {      /* can never be destroyed, never counts toward
 
 /* ---------------------------------------------------------------- capsules */
 enum { FX_BREAKER, FX_BLAST, FX_LASER, FX_CATCH, FX_DOUBLE, FX_DIVIDER, FX_GRAVITY, FX_MAGNET,
-       FX_REVERSE, FX_GHOST, FX_ANCHOR, FX_COUNT };
-static const u16 fx_time[FX_COUNT] = { 1080, 1200, 1680, 1800, 1800, 960, 1440, 1800, 420, 480, 480 };
+       FX_REVERSE, FX_GHOST, FX_ANCHOR, FX_MAGBALL, FX_COUNT };
+static const u16 fx_time[FX_COUNT] = { 1080, 1200, 1680, 1800, 1800, 960, 1440, 1800, 420, 480, 480, 1200 };
 
 static const char *const cap_name[NUM_CAPSULES] = {
     "WIDE PADDLE", "MULTI BALL", "BREAKER", "LASER", "CATCH", "SLOW BALL", "EXTRA LIFE", "SHIELD",
-    "BLAST BALL", "DOUBLE SCORE", "DIVIDER", "GRAVITY BALL", "MAGNET",
+    "BLAST BALL", "DOUBLE SCORE", "DIVIDER", "GRAVITY BALL", "MAGNET", "MAGNET BALL",
     "SHRINK", "FAST BALL", "REVERSE", "GHOST BALL", "HEAVY PADDLE",
 };
 /* how often each capsule turns up, relative to the others in its group */
-static const u8 cap_weight[NUM_CAPSULES] = { 10, 9, 4, 7, 6, 7, 2, 7, 5, 6, 4, 5, 6, 8, 8, 6, 5, 6 };
+static const u8 cap_weight[NUM_CAPSULES] = { 10, 9, 4, 7, 6, 7, 2, 7, 5, 6, 4, 5, 6, 5, 8, 8, 6, 5, 6 };
 
 /* --------------------------------------------------------------- mutators */
 /* Three of these are dealt before every stage (unless switched off). */
@@ -133,6 +133,9 @@ static Shot shots[MAX_SHOTS];
 static Particle parts[MAX_PARTS];
 typedef struct { s16 x, y; u8 age, big, mirror; } Blast;       /* an explosion in progress; age 0 = free */
 static Blast blasts[MAX_BLASTS];
+#define MAX_IMPACTS 10
+typedef struct { s16 x, y; u8 age; } Impact;                   /* the flash where a ball struck; age 0 = free */
+static Impact impacts[MAX_IMPACTS];
 static int fin_x, fin_y;
 static Cell booms[MAX_BOOMS], flashes[MAX_FLASH], magnets[MAX_MAGNETS], hidden[MAX_HIDDEN];
 static int num_magnets, num_hidden;
@@ -391,6 +394,14 @@ static void ring(int x, int y) {
     }
 }
 
+/* The flash where a ball strikes a brick, a wall or the paddle. */
+HOT static void impact(int x, int y) {
+    static int next;
+    Impact *m = &impacts[next];
+    if (++next == MAX_IMPACTS) next = 0;
+    m->x = x; m->y = y; m->age = 1;
+}
+
 /* A fireball: six frames of 64x64 (big) or 32x32. */
 static void blast(int x, int y, int big) {
     Blast *pick = &blasts[0];
@@ -410,6 +421,14 @@ static void update_particles(void) {
         p->vy += 14;
         int size = p->life > 14 ? 0 : (p->life > 6 ? 1 : 2);
         sprite(p->x >> 8, p->y >> 8, O_PARTICLE + size * 15 + p->colour - 1, OP_PARTICLE, 0, 0, 0);
+    }
+    for (int i = 0; i < MAX_IMPACTS; i++) {
+        Impact *m = &impacts[i];
+        if (!m->age) continue;
+        int f = (m->age - 1) / 3;
+        if (f >= 3) { m->age = 0; continue; }
+        m->age++;
+        sprite(m->x - 8, m->y - 8, O_IMPACT + f * 4, OP_SHOT, 0, 1, 0);
     }
     for (int i = 0; i < MAX_BLASTS; i++) {        /* fireballs, behind the sparks */
         Blast *b = &blasts[i];
@@ -919,8 +938,8 @@ HOT static void step_ball(Ball *b, int vx, int vy) {
     /* horizontal move */
     s32 nx = b->x + vx;
     int px = nx >> 8, py = b->y >> 8;
-    if (!open && px - BALL_R < FIELD_L) { nx = (FIELD_L + BALL_R) << 8; b->dx = iabs(b->dx); b->squash = 0x84; wall_bounce(b); }
-    else if (!open && px + BALL_R > FIELD_R) { nx = (FIELD_R - BALL_R) << 8; b->dx = -iabs(b->dx); b->squash = 0x84; wall_bounce(b); }
+    if (!open && px - BALL_R < FIELD_L) { nx = (FIELD_L + BALL_R) << 8; b->dx = iabs(b->dx); b->squash = 0x84; wall_bounce(b); impact(FIELD_L, py); }
+    else if (!open && px + BALL_R > FIELD_R) { nx = (FIELD_R - BALL_R) << 8; b->dx = -iabs(b->dx); b->squash = 0x84; wall_bounce(b); impact(FIELD_R, py); }
     else {
         int ex = vx > 0 ? px + BALL_R - 1 : px - BALL_R;
         int cell = probe(b, ex, py);
@@ -929,7 +948,7 @@ HOT static void step_ball(Ball *b, int vx, int vy) {
         if (cell >= 0) {
             int res = touch(b, cell, 0, vx);
             if (res == WARPED) return;
-            if (res != PASS) { nx = b->x; b->squash = 0x84; }
+            if (res != PASS) { nx = b->x; b->squash = 0x84; impact(ex, py); }
             if (res == BOUNCE) b->dx = -b->dx;
         }
         if (open) {                               /* out of one side, in from the other */
@@ -942,7 +961,7 @@ HOT static void step_ball(Ball *b, int vx, int vy) {
     /* vertical move */
     s32 ny = b->y + vy;
     px = b->x >> 8; py = ny >> 8;
-    if (!open && py - BALL_R < FIELD_T) { ny = (FIELD_T + BALL_R) << 8; b->dy = iabs(b->dy); b->squash = 4; wall_bounce(b); }
+    if (!open && py - BALL_R < FIELD_T) { ny = (FIELD_T + BALL_R) << 8; b->dy = iabs(b->dy); b->squash = 4; wall_bounce(b); impact(px, FIELD_T); }
     else {
         int ey = vy > 0 ? py + BALL_R - 1 : py - BALL_R;
         int cell = probe(b, px, ey);
@@ -951,7 +970,7 @@ HOT static void step_ball(Ball *b, int vx, int vy) {
         if (cell >= 0) {
             int res = touch(b, cell, 1, vy);
             if (res == WARPED) return;
-            if (res != PASS) { ny = b->y; b->squash = 4; }
+            if (res != PASS) { ny = b->y; b->squash = 4; impact(px, ey); }
             if (res == BOUNCE) b->dy = -b->dy;
         }
         if (open && ny < -(BALL_R << 8)) ny = (SCREEN_H + BALL_R) << 8;   /* out of the top, in from below */
@@ -980,7 +999,8 @@ HOT static void step_ball(Ball *b, int vx, int vy) {
         } else {
             sfx_play(SFX_PADDLE, 0);
         }
-        burst(px, PADDLE_Y, 14, 2, 120);
+        burst(px, PADDLE_Y, 14, 4, 160);
+        impact(px, PADDLE_Y);
         return;
     }
     if (shield && b->dy > 0 && py + BALL_R >= SHIELD_Y) {
@@ -1012,6 +1032,39 @@ static void launch(Ball *b) {
     }
 }
 
+/* Magnet ball: plain bricks near the leading ball slide a cell towards it. */
+static void magball_pull(Ball *lead) {
+    int bc = ((lead->x >> 8) - FIELD_L) >> 4, br = ((lead->y >> 8) - FIELD_T) >> 3, moved = 0;
+    u16 done[ROWS];
+    for (int r = 0; r < ROWS; r++) done[r] = 0;
+    for (int r = br - 5; r <= br + 5; r++)
+        for (int c = bc - 3; c <= bc + 3; c++) {
+            if (r < 0 || r >= ROWS || c < 0 || c >= COLS || (done[r] >> c & 1)) continue;
+            int t = grid[r][c];
+            if (!t || (t > B_STEEL && t != B_TNT) || shielded[r][c]) continue;
+            int sc = c < bc ? 1 : (c > bc ? -1 : 0), sr = r < br ? 1 : (r > br ? -1 : 0);
+            int wide = iabs(bc - c) * 2 >= iabs(br - r);          /* cells are twice as wide as tall */
+            for (int k = 0; k < 2; k++) {
+                int c2 = c + ((k == 0) == wide ? sc : 0), r2 = r + ((k == 0) == wide ? 0 : sr);
+                if ((c2 == c && r2 == r) || r2 < 0 || r2 >= ROWS || brick_y(r2) > PADDLE_Y - 30 ||
+                    grid[r2][c2] || !cell_free(c2, r2)) continue;        /* never down onto the paddle */
+                u8 v; u16 w;
+                v = grid[r][c]; grid[r][c] = grid[r2][c2]; grid[r2][c2] = v;
+                v = hp[r][c]; hp[r][c] = hp[r2][c2]; hp[r2][c2] = v;
+                v = orig[r][c]; orig[r][c] = orig[r2][c2]; orig[r2][c2] = v;
+                v = shown[r][c]; shown[r][c] = shown[r2][c2]; shown[r2][c2] = v;
+                w = respawn[r][c]; respawn[r][c] = respawn[r2][c2]; respawn[r2][c2] = w;
+                done[r2] |= 1 << c2;
+                draw_brick(c, r, 0);
+                draw_brick(c2, r2, 0);
+                particle(brick_x(c), brick_y(r), 0, 0, 8, 2);
+                moved = 1;
+                break;
+            }
+        }
+    if (moved) grid_changed();
+}
+
 /* Gravity ball: the first few balls lean towards their nearest brick. */
 HOT static void gravity_steer(void) {
     int done = 0;
@@ -1038,6 +1091,11 @@ HOT static void update_balls(void) {
     int bend_tick = !(frame & 3), trail = fx[FX_BREAKER] || fx[FX_BLAST];
     if (catch_timer) catch_timer--;
     if (fx[FX_GRAVITY] && !(frame & 7)) gravity_steer();
+    Ball *lead = 0;                               /* magnet ball: the first ball in flight is the magnet */
+    if (fx[FX_MAGBALL])
+        for (int i = 0; i < MAX_BALLS && !lead; i++)
+            if (balls[i].active && !balls[i].stuck) lead = &balls[i];
+    if (lead && !finale && frame % 14 == 0) magball_pull(lead);
     nballs = 0;
     for (int i = 0; i < MAX_BALLS; i++) nballs += balls[i].active;
     for (int i = 0; i < MAX_BALLS; i++) {
@@ -1055,17 +1113,20 @@ HOT static void update_balls(void) {
                 if (MUT(M_WIND)) { b->dx += wind * 9; bent = 1; }
                 for (int m = 0; m < num_magnets; m++) {
                     int ddx = brick_x(magnets[m].c) - px, ddy = brick_y(magnets[m].r) - py;
-                    if (iabs(ddx) >= 48 || iabs(ddy) >= 36) continue;
+                    if (iabs(ddx) >= 76 || iabs(ddy) >= 54) continue;
                     magnets[m].timer = 12;        /* pulling: show its field */
-                    if (iabs(ddx) > 4) { b->dx += ddx > 0 ? 14 : -14; bent = 1; }
+                    if (iabs(ddx) > 4) { b->dx += ddx > 0 ? 44 : -44; bent = 1; }
                 }
                 if (bent) norm_dx(b);
-                if (fx[FX_MAGNET] && b->dy > 0 && py > PADDLE_Y - 72) {     /* magnet capsule: the paddle reels it in */
+                if (lead && b != lead) {                  /* the other balls swarm to the magnet ball */
+                    int ddx = (lead->x >> 8) - px, ddy = (lead->y >> 8) - py;
+                    if (iabs(ddx) >= iabs(ddy)) { if (iabs(ddx) > 6) { b->dx += ddx > 0 ? 50 : -50; norm_dx(b); } }
+                    else { b->dy += ddy > 0 ? 50 : -50; norm_dy(b); }
+                }
+                if (fx[FX_MAGNET] && b->dy > 0 && py > PADDLE_Y - 110) {     /* magnet capsule: the paddle reels it in */
                     int ddx = (pad_x >> 8) + pad_w / 2 - px;
-                    if (iabs(ddx) < 90) {
-                        pad_pull = 8;
-                        if (iabs(ddx) > 5) { b->dx += ddx > 0 ? 34 : -34; norm_dx(b); }
-                    }
+                    pad_pull = 8;
+                    if (iabs(ddx) > 4) { b->dx += ddx > 0 ? 84 : -84; norm_dx(b); }
                 }
                 if (MUT(M_HEAVY)) { b->dy += 7; norm_dy(b); }
             }
@@ -1088,7 +1149,14 @@ HOT static void update_balls(void) {
         int tile = O_BALL;
         if (b->squash & 0x7F) tile += b->squash & 0x80 ? 2 : 1;
         b->spare = oam_n;                         /* where its sprite is, for slow-mo */
-        sprite(px - 4, py - 4, tile, pal, 0, 0, 0);
+        sprite(px - 4, py - 4, tile, b == lead ? OP_BALL + 2 : pal, 0, 0, 0);
+        if (b == lead) {                              /* its field closes in from all four sides */
+            int d = 7 - ((frame >> 1) & 7), n = d < 3 ? 0 : (d < 6 ? 1 : 2);
+            sprite(px - 12 - d, py - 4, O_WAVE + n, OP_WAVE, 0, 0, 0);
+            sprite(px + 4 + d, py - 4, O_WAVE + n, OP_WAVE, 0, 0, 1);
+            sprite(px - 8, py - 12 - d, O_WAVE_UP + n * 2, OP_WAVE, 1, 0, 0);
+            sprite(px - 8, py + 4 + d, O_WAVE_DOWN + n * 2, OP_WAVE, 1, 0, 0);
+        }
     }
 }
 
@@ -1194,6 +1262,7 @@ static void collect(int type) {
     case CAP_DIVIDER: fx[FX_DIVIDER] = fx_time[FX_DIVIDER]; sound = SFX_POWER; break;
     case CAP_GRAVITY: fx[FX_GRAVITY] = fx_time[FX_GRAVITY]; break;
     case CAP_MAGNET: fx[FX_MAGNET] = fx_time[FX_MAGNET]; break;
+    case CAP_MAGBALL: fx[FX_MAGBALL] = fx_time[FX_MAGBALL]; sound = SFX_POWER; break;
     case CAP_REVERSE: fx[FX_REVERSE] = fx_time[FX_REVERSE]; break;
     case CAP_GHOST: fx[FX_GHOST] = fx_time[FX_GHOST]; break;
     case CAP_ANCHOR: fx[FX_ANCHOR] = fx_time[FX_ANCHOR]; break;
@@ -1394,6 +1463,7 @@ static void load_level(void) {
     drought = 3;
     shake = msg_timer = hitstop = flash = finale = 0;
     for (int i = 0; i < MAX_BLASTS; i++) blasts[i].age = 0;
+    for (int i = 0; i < MAX_IMPACTS; i++) impacts[i].age = 0;
     focus_left = FOCUS_USES;
     focus_timer = 0;
     wind = rnd() & 1 ? 1 : -1;

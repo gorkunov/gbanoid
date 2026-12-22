@@ -595,6 +595,7 @@ ICONS = {
     'DIVIDER': ["....##....", "....##....", "...k..k...", "..k....k..", ".k......k.", "##......##", "##......##"],
     'MAGNET':  [".rr....cc.", ".rr....cc.", ".##....##.", ".##....##.", ".##....##.", ".###..###.", "..######..", "...gggg..."],
     'GRAVITY': ["....yy....", "....yy....", "..######..", "yy######yy", "yy####ggyy", "..##gggg..", "....yy....", "....yy...."],
+    'MAGBALL': ["..######..", "r.######.c", "rr######cc", "rr####ggcc", "r.##gggg.c", "...gggg..."],
     'SHRINK':  ["#........#", "##......##", "###.cc.###", "###.cc.###", "##......##", "#........#"],
     'FAST':    ["#...#.....", ".#...#....", "..#...#...", "...#...#..", "..#...#...", ".#...#....", "#...#....."],
     'REVERSE': ["..#.......", ".##.......", "#########.", ".##.......", ".......y..", ".......yy.", ".yyyyyyyyy", ".......yy.", ".......y.."],
@@ -606,7 +607,7 @@ ICON_INK = {'#': 6, 'y': 10, 'c': 12, 'r': 13, 'g': 14, 'k': 15}
 # capsule order defines the CAP_* ids used by the game
 CAPSULES = [
     ('EXPAND', 0), ('MULTI', 1), ('BREAKER', 2), ('LASER', 1), ('CATCH', 0), ('SLOW', 0),
-    ('LIFE', 2), ('SHIELD', 1), ('BLAST', 2), ('DOUBLE', 2), ('DIVIDER', 2), ('GRAVITY', 1), ('MAGNET', 1),
+    ('LIFE', 2), ('SHIELD', 1), ('BLAST', 2), ('DOUBLE', 2), ('DIVIDER', 2), ('GRAVITY', 1), ('MAGNET', 1), ('MAGBALL', 1),
     ('SHRINK', 3), ('FAST', 3), ('REVERSE', 4), ('GHOST', 4), ('ANCHOR', 4),
 ]
 CAPSULE_BASES = [(48, 184, 72), (56, 116, 240), (232, 164, 28), (220, 40, 52), (144, 56, 208), (130, 134, 150)]
@@ -1007,6 +1008,22 @@ def main():
         if 1 <= y <= 5:
             shot[y][2] = shot[y][5] = 1          # a red glow either side of the bolt
     ob.add_canvas('O_SHOT', shot)
+    # the flash where a ball strikes something: three 16x16 frames, shot palette (1 red, 2 yellow, 3 white)
+    for f, (r0, r1, core) in enumerate(((0, 4, 3), (2, 6, 2), (5, 7.6, 0))):
+        cv = canvas(16, 16)
+        for y in range(16):
+            for x in range(16):
+                dx, dy = x - 7.5, y - 7.5
+                d = math.hypot(dx, dy)
+                a = math.atan2(dy, dx) / (math.pi / 4)
+                on_ray = abs(a - round(a)) * d < (1.1 if round(a) % 2 == 0 else 0.75)
+                if d < core:
+                    cv[y][x] = 3 if d < core - 1 else 2
+                elif r0 <= d <= r1 and on_ray:
+                    cv[y][x] = (3 if d < (r0 + r1) / 2 else 2) if f < 2 else (2 if (x + y) & 1 else 1)
+        idx = ob.add_canvas(None, cv)
+        if f == 0:
+            ob.names['O_IMPACT'] = idx[0]
     for i, (name, _) in enumerate(CAPSULES):
         idx = ob.add_canvas(None, capsule(name))
         if i == 0:

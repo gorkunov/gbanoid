@@ -74,7 +74,8 @@ everything breakable), laser (a gun on each end of the paddle), catch, slow ball
 extra life, shield (saves one ball), blast ball (every hit explodes), double
 score, divider (every brick hit splits the ball, up to 40 balls), gravity ball
 (capsules fly to the ball, which collects them, and the ball leans towards the
-nearest brick), magnet (the paddle pulls a falling ball towards itself).
+nearest brick), magnet (the paddle pulls a falling ball towards itself), magnet
+ball (the leading ball drags nearby bricks and the other balls towards it).
 
 Bad (red, purple): shrink, fast ball, reverse controls, ghost ball (flickers out
 of sight), heavy paddle.
