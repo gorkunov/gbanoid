@@ -25,7 +25,7 @@
 #define FIELD_TILES 28            /* playfield width in tiles, between the walls */
 #define HUD_X 20                  /* lives and score sit in the top wall, right corner */
 #define HUD_L (HUD_X - 5)          /* left end of the readout: slow-mo charges */
-#define VERSION "V1.11"
+#define VERSION "V1.13"
 #define FOCUS_USES 10              /* slow-mo charges per life */
 #define FOCUS_TIME 120            /* frames one charge lasts */
 #define START_LIVES 5
@@ -42,11 +42,12 @@ enum {
     B_MAGNET,                     /* bends the path of balls passing by */
     B_HIDDEN,                     /* only visible while a ball is close */
     B_SNIPER,                     /* shoots at the ball when it has a clear line of sight */
+    B_BOMB,                       /* heavy bomb: takes out everything within two cells */
     B_TYPES
 };
-static const u8 base_hp[B_TYPES] = { 0, 1, 1, 1, 1, 1, 1, 1, 2, 3, 1, 1, 1, 1, 2, 2, 1, 1, 2, 1, 2 };
-static const u8 brick_value[B_TYPES] = { 0, 10, 10, 10, 10, 10, 10, 10, 30, 50, 0, 20, 0, 0, 60, 80, 0, 0, 40, 20, 70 };
-static const u8 brick_dust[B_TYPES] = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 7, 2, 4, 14, 8, 8, 15, 11, 1 };
+static const u8 base_hp[B_TYPES] = { 0, 1, 1, 1, 1, 1, 1, 1, 2, 3, 1, 1, 1, 1, 2, 2, 1, 1, 2, 1, 2, 1 };
+static const u8 brick_value[B_TYPES] = { 0, 10, 10, 10, 10, 10, 10, 10, 30, 50, 0, 20, 0, 0, 60, 80, 0, 0, 40, 20, 70, 40 };
+static const u8 brick_dust[B_TYPES] = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 7, 2, 4, 14, 8, 8, 15, 11, 1, 12 };
 
 static int is_fixed(int t) {      /* can never be destroyed, never counts towards the stage */
     return t == B_GOLD || t == B_PORTAL_A || t == B_PORTAL_B || t == B_MIRROR_F || t == B_MIRROR_B;
@@ -54,16 +55,17 @@ static int is_fixed(int t) {      /* can never be destroyed, never counts toward
 
 /* ---------------------------------------------------------------- capsules */
 enum { FX_BREAKER, FX_BLAST, FX_LASER, FX_CATCH, FX_DOUBLE, FX_DIVIDER, FX_GRAVITY, FX_MAGNET,
-       FX_REVERSE, FX_GHOST, FX_ANCHOR, FX_MAGBALL, FX_COUNT };
-static const u16 fx_time[FX_COUNT] = { 1080, 1200, 1680, 1800, 1800, 960, 1440, 1800, 420, 480, 480, 1200 };
+       FX_REVERSE, FX_GHOST, FX_ANCHOR, FX_MAGBALL, FX_RAIL, FX_COUNT };
+static const u16 fx_time[FX_COUNT] = { 1080, 1200, 1680, 1800, 1800, 960, 1440, 1800, 420, 480, 480, 1200, 500 };
 
 static const char *const cap_name[NUM_CAPSULES] = {
     "WIDE PADDLE", "MULTI BALL", "BREAKER", "LASER", "CATCH", "SLOW BALL", "EXTRA LIFE", "SHIELD",
     "BLAST BALL", "DOUBLE SCORE", "DIVIDER", "GRAVITY BALL", "MAGNET", "MAGNET BALL",
+    "RAILGUN",
     "SHRINK", "FAST BALL", "REVERSE", "GHOST BALL", "HEAVY PADDLE",
 };
 /* how often each capsule turns up, relative to the others in its group */
-static const u8 cap_weight[NUM_CAPSULES] = { 10, 9, 4, 7, 6, 7, 2, 7, 5, 6, 4, 5, 6, 5, 8, 8, 6, 5, 6 };
+static const u8 cap_weight[NUM_CAPSULES] = { 10, 9, 4, 7, 6, 7, 2, 7, 5, 6, 4, 5, 6, 5, 0, 8, 8, 6, 5, 6 };   /* railgun: never at random */
 
 /* --------------------------------------------------------------- mutators */
 /* Three of these are dealt before every stage (unless switched off). */
@@ -156,6 +158,11 @@ static int opt_mutators = 1, opt_music = 1, opt_campaign = 1;
 static s32 pad_x;                 /* left edge, 24.8 fixed point */
 static int pad_w, pad_v, pad_bump;
 static int shield, void_timer, serving, catch_timer, pad_pull;
+static int holding;                /* a ball is held on the paddle (served or caught), waiting to be thrown */
+static int rail_idx = -1;          /* railgun: the ball that has turned into the beam, kept inside the paddle */
+static u8 rail_cell[3];            /* the brick that holds this stage's railgun capsule (room for more); 0xFF once dropped */
+static struct { s16 ya, yc, bx, by; u8 age, side; } rail;
+static s16 rail_mtx[16];           /* the beam's four turned sprites: OAM's first four affine matrices */
 static int serve_aim;              /* the serve's direction, -16..16 across the paddle's fan; L and R turn it */
 static u8 gun_cool[2];
 static int ball_speed, base_speed, nballs, split_req;
@@ -239,6 +246,7 @@ static void vsync(void) {
     bios_vblank_wait();
     for (int i = 0; i < oam_n * 4; i++) OAM[i] = oam_buf[i];
     for (int i = oam_n; i < oam_prev; i++) OAM[i * 4] = 0x0200;
+    for (int i = 0; i < 16; i++) OAM[i * 4 + 3] = rail_mtx[i];
     oam_prev = oam_n;
     oam_n = 0;
     REG_BGHOFS(0) = -shake_x & 0x1FF;
@@ -546,6 +554,7 @@ HOT static void draw_brick(int c, int r, int lit) {
     case B_MAGNET: tile = T_MAGNET; pal = PAL_SPECIAL; break;
     case B_HIDDEN: tile = T_HIDDEN; pal = PAL_SPECIAL; break;
     case B_SNIPER: tile = T_SNIPER; pal = PAL_SPECIAL; break;
+    case B_BOMB: tile = T_BOMB; pal = PAL_TNT; break;
     default: tile = T_BRICK; pal = PAL_BRICK + t - 1; break;
     }
     if (shielded[r][c]) over = T_OVER_SHIELD;
@@ -596,9 +605,30 @@ HOT static void rebuild_grid(void) {
             for (int c = 0; c < COLS; c++) draw_brick(c, r, 0);
 }
 
+#define BIG_BOOM 0x80                             /* flag in a queued explosion's timer: a heavy bomb */
+static void explode(int c, int r, int reach);
+
 static void queue_boom(int c, int r, int delay) {
     for (int i = 0; i < MAX_BOOMS; i++)
         if (!booms[i].timer) { booms[i].c = c; booms[i].r = r; booms[i].timer = delay; return; }
+    if (delay & BIG_BOOM) explode(c, r, 2);       /* no room to queue it: a heavy bomb still goes off */
+}
+
+static void spawn_capsule(int x, int y, int type) {
+    Capsule *cp = &caps[0];
+    for (int i = 0; i < MAX_CAPS; i++) if (!caps[i].active) { cp = &caps[i]; break; }
+    cp->active = 1; cp->type = type; cp->x = x - 8; cp->y = (y - 4) << 8;
+}
+
+/* A few bricks in the first rows hold the stage's railgun capsules. */
+static int rail_drop(int c, int r) {
+    for (int i = 0; i < 3; i++)
+        if (rail_cell[i] == (r << 4 | c)) {
+            rail_cell[i] = 0xFF;
+            spawn_capsule(brick_x(c), brick_y(r), CAP_RAILGUN);
+            return 1;
+        }
+    return 0;
 }
 
 static void drop_capsule(int x, int y) {
@@ -636,7 +666,16 @@ static int hit_brick(int c, int r, int power) {
     int t = grid[r][c];
     if (!t) return 0;
     int x = brick_x(c), y = brick_y(r);
-    if (is_fixed(t) || shielded[r][c]) {
+    if (t == B_GOLD && power >= 100) {            /* the breaker goes through gold as well */
+        grid[r][c] = 0;
+        draw_brick(c, r, 0);
+        burst(x, y, brick_dust[t], 6, 240);
+        add_score(20);
+        sfx_play(SFX_GOLD, 0);
+        sfx_play(SFX_BRICK, combo);
+        return 1;
+    }
+    if (is_fixed(t) || (shielded[r][c] && power < 100)) {
         flash_brick(c, r);
         if (power < 99) sfx_play(t == B_MIRROR_F || t == B_MIRROR_B ? SFX_MIRROR : (shielded[r][c] ? SFX_SHIELDED : SFX_GOLD), 0);
         return 0;
@@ -670,7 +709,9 @@ static int hit_brick(int c, int r, int power) {
         flash = 3;
     }
     if (t == B_GEN || t == B_MAGNET || t == B_HIDDEN || t == B_SNIPER) grid_changed();
-    if (t == B_TNT || (MUT(M_VOLATILE) && rnd_range(100) < (SYN(S_FIRESTORM) ? 35 : 12))) queue_boom(c, r, 4);
+    if (rail_drop(c, r)) { }
+    else if (t == B_BOMB) queue_boom(c, r, 6 | BIG_BOOM);
+    else if (t == B_TNT || (MUT(M_VOLATILE) && rnd_range(100) < (SYN(S_FIRESTORM) ? 35 : 12))) queue_boom(c, r, 4);
     else drop_capsule(x, y);
     if (!bricks_left && !finale) {            /* the last brick goes out with a bang */
         finale = FINALE_TIME;
@@ -690,7 +731,7 @@ static int hit_brick(int c, int r, int power) {
     return 1;
 }
 
-static void explode(int c, int r) {
+static void explode(int c, int r, int reach) {
     int x = brick_x(c), y = brick_y(r);
     burst(x, y, 12, 8, 420);
     burst(x, y, 13, 6, 300);
@@ -699,8 +740,17 @@ static void explode(int c, int r) {
     if (shake < 8) shake = 8;
     hitstop = 2;
     if (flash < 2) flash = 2;
-    for (int dr = -1; dr <= 1; dr++)
-        for (int dc = -1; dc <= 1; dc++) {
+    if (reach > 1) {                              /* heavy bomb: a fireball and a shockwave */
+        blast(x, y, 1);
+        ring(x, y);
+        burst(x, y, 12, 10, 560);
+        sfx_play(SFX_EXPLODE, 8);
+        shake = 18;
+        hitstop = 4;
+        flash = 5;
+    }
+    for (int dr = -reach; dr <= reach; dr++)
+        for (int dc = -reach; dc <= reach; dc++) {
             int nc = c + dc, nr = r + dr;
             if ((dc || dr) && nc >= 0 && nc < COLS && nr >= 0 && nr < ROWS) hit_brick(nc, nr, 99);
         }
@@ -804,7 +854,10 @@ HOT static void hidden_tick(void) {
 
 static void update_bricks(void) {
     for (int i = 0; i < MAX_BOOMS; i++)
-        if (booms[i].timer && !--booms[i].timer) explode(booms[i].c, booms[i].r);
+        if (booms[i].timer & ~BIG_BOOM) {
+            int big = booms[i].timer & BIG_BOOM;
+            if (!(--booms[i].timer & ~BIG_BOOM)) { booms[i].timer = 0; explode(booms[i].c, booms[i].r, big ? 2 : 1); }
+        }
     for (int i = 0; i < MAX_FLASH; i++)
         if (flashes[i].timer && !--flashes[i].timer) draw_brick(flashes[i].c, flashes[i].r, 0);
 }
@@ -852,10 +905,11 @@ static void aim_from_paddle(Ball *b, int offset) {
     b->dy = paddle_dy[i + 16];
 }
 
-/* The direction a held ball will leave in: the aimed one for a serve, else by where it sits. */
+/* The direction held balls will leave in, all of them together: L and R turn it. */
 static void aim_held(Ball *b) {
-    if (serving) { b->dx = paddle_dx[serve_aim + 16]; b->dy = paddle_dy[serve_aim + 16]; }
-    else aim_from_paddle(b, b->stick_off);
+    (void)aim_from_paddle;
+    b->dx = paddle_dx[serve_aim + 16];
+    b->dy = paddle_dy[serve_aim + 16];
 }
 
 static void serve(void) {
@@ -867,6 +921,7 @@ static void serve(void) {
     ball_speed = base_speed;
     serving = 1;
     serve_aim = rnd_range(9) - 4;
+    rail_idx = -1;
     combo = 0;
     nballs = 1;
 }
@@ -974,12 +1029,12 @@ static int touch(Ball *b, int cell, int axis, int v) {
         norm_dx(b);
         return TURNED;
     }
+    if (fx[FX_BREAKER]) {                         /* ploughs through anything, gold and shields included; */
+        hit_brick(c, r, 100);                     /* with blast as well, exploding as it goes */
+        if (fx[FX_BLAST]) queue_boom(c, r, 1);
+        return PASS;
+    }
     if (t != B_GOLD && !shielded[r][c]) {
-        if (fx[FX_BREAKER]) {                     /* with blast as well: ploughs through, exploding */
-            hit_brick(c, r, 99);
-            if (fx[FX_BLAST]) queue_boom(c, r, 1);
-            return PASS;
-        }
         if (fx[FX_BLAST]) { hit_brick(c, r, 99); queue_boom(c, r, 1); b->bounces = 0; return BOUNCE; }
         if (fx[FX_DIVIDER]) split_req = 1;
     }
@@ -1048,7 +1103,12 @@ HOT static void step_ball(Ball *b, int vx, int vy) {
         if (ball_speed < base_speed + 150) ball_speed += 6;
         if (MUT(M_ELASTIC)) resize_paddle(pad_w - 4);
         if (fx[FX_CATCH]) {
-            int half = pad_w / 2 - 2;
+            int half = pad_w / 2 - 2, others = 0;
+            for (int i = 0; i < MAX_BALLS; i++) others |= balls[i].active && balls[i].stuck && i != rail_idx;
+            if (!others) {                        /* the first one caught sets the aim, by where it landed */
+                int a = offset * 16 / (pad_w / 2);
+                serve_aim = a < -16 ? -16 : (a > 16 ? 16 : a);
+            }
             b->stuck = 1;
             b->stick_off = offset < -half ? -half : (offset > half ? half : offset);
             catch_timer = 150;
@@ -1098,7 +1158,7 @@ static void magball_pull(Ball *lead) {
         for (int c = bc - 3; c <= bc + 3; c++) {
             if (r < 0 || r >= ROWS || c < 0 || c >= COLS || (done[r] >> c & 1)) continue;
             int t = grid[r][c];
-            if (!t || (t > B_STEEL && t != B_TNT) || shielded[r][c]) continue;
+            if (!t || (t > B_STEEL && t != B_TNT && t != B_BOMB) || shielded[r][c]) continue;
             int sc = c < bc ? 1 : (c > bc ? -1 : 0), sr = r < br ? 1 : (r > br ? -1 : 0);
             int wide = iabs(bc - c) * 2 >= iabs(br - r);          /* cells are twice as wide as tall */
             for (int k = 0; k < 2; k++) {
@@ -1111,6 +1171,7 @@ static void magball_pull(Ball *lead) {
                 v = orig[r][c]; orig[r][c] = orig[r2][c2]; orig[r2][c2] = v;
                 v = shown[r][c]; shown[r][c] = shown[r2][c2]; shown[r2][c2] = v;
                 w = respawn[r][c]; respawn[r][c] = respawn[r2][c2]; respawn[r2][c2] = w;
+                for (int i = 0; i < 3; i++) if (rail_cell[i] == (r << 4 | c)) rail_cell[i] = r2 << 4 | c2;
                 done[r2] |= 1 << c2;
                 draw_brick(c, r, 0);
                 draw_brick(c2, r2, 0);
@@ -1160,6 +1221,12 @@ HOT static void update_balls(void) {
         if (!b->active) continue;
         if (b->warp) b->warp--;
         if (b->squash & 0x7F) b->squash--;
+        if (i == rail_idx) {                      /* it is the beam for now: nothing to move or draw */
+            b->x = ((pad_x >> 8) + pad_w / 2) << 8;
+            b->y = (PADDLE_Y - BALL_R) << 8;
+            nballs++;
+            continue;
+        }
         if (b->stuck) {
             b->x = ((pad_x >> 8) + pad_w / 2 + b->stick_off) << 8;
             b->y = (PADDLE_Y - BALL_R) << 8;
@@ -1389,13 +1456,9 @@ static Ball *first_ball(void) {
     return 0;
 }
 
-/* Trajectory mutator: a dotted line showing where the first ball is heading. */
-static void draw_trajectory(int dots, int bold) {
-    Ball *b = first_ball();
-    if (!b) return;
-    Ball aim = *b;
-    if (b->stuck) aim_held(&aim);
-    int x = aim.x, y = aim.y, dx = aim.dx * 7, dy = aim.dy * 7;
+/* A dotted line along the path a ball would take from a point. */
+static void trace_path(int x, int y, int dx, int dy, int dots, int bold) {
+    dx *= 7; dy *= 7;
     for (int i = 0; i < dots; i++) {
         x += dx; y += dy;
         int px = x >> 8, py = y >> 8;
@@ -1409,6 +1472,138 @@ static void draw_trajectory(int dots, int bold) {
         px = x >> 8; py = y >> 8;
         if (py > PADDLE_Y - 2 || cell_at(px, py) >= 0) return;
         sprite(px, py, O_PARTICLE + (bold ? 15 : 30) + 10, OP_PARTICLE, 0, 0, 0);
+    }
+}
+
+/* Trajectory mutator: where the first ball is heading. */
+static void draw_trajectory(int dots, int bold) {
+    Ball *b = first_ball();
+    if (b && b - balls == rail_idx) b = 0;
+    for (int i = 0; i < MAX_BALLS && (!b || b->stuck); i++)
+        if (balls[i].active && !balls[i].stuck) b = &balls[i];
+    if (b && !b->stuck) trace_path(b->x, b->y, b->dx, b->dy, dots, bold);
+}
+
+/* Held balls: the way they will be thrown. A serve of three shows all three. */
+static void draw_aim(void) {
+    Ball *b = 0;
+    for (int i = MAX_BALLS - 1; i >= 0; i--)
+        if (balls[i].active && balls[i].stuck && i != rail_idx) b = &balls[i];
+    if (!b) return;
+    Ball aim = *b;
+    aim_held(&aim);
+    trace_path(aim.x, aim.y, aim.dx, aim.dy, 20, 1);
+    if (serving && (MUT(M_TRIPLE) || heavy_rain()))
+        for (int k = 0; k < 2; k++) {             /* the same turn clone_ball gives them */
+            Ball side = aim;
+            int t = k ? 108 : -108;
+            side.dx = (aim.dx * 232 - aim.dy * t) >> 8;
+            side.dy = (aim.dx * t + aim.dy * 232) >> 8;
+            if (side.dy == 0) side.dy = -1;
+            norm_dx(&side);
+            trace_path(side.x, side.y, side.dx, side.dy, 14, 0);
+        }
+}
+
+/* ----------------------------------------------------------------- railgun */
+/* The ball turns into a beam: out of the middle of the paddle to a side wall,
+ * on to a brick, across to the other wall and back into the paddle, a new
+ * path every shot. Everything on the way breaks. */
+static void rail_start(void) {
+    fx[FX_RAIL] = fx_time[FX_RAIL];
+    if (rail_idx >= 0 && balls[rail_idx].active) return;
+    Ball *b = 0;
+    for (int i = MAX_BALLS - 1; i >= 0; i--)
+        if (balls[i].active && (!b || (b->stuck && !balls[i].stuck) || balls[i].stuck == b->stuck)) b = &balls[i];
+    if (!b) return;
+    rail_idx = b - balls;
+    b->stuck = 1;
+    b->stick_off = 0;
+    b->bounces = b->squash = 0;
+    serving = 0;
+    rail.age = 255;
+}
+
+static void rail_end(void) {
+    fx[FX_RAIL] = 0;
+    if (rail_idx < 0) return;
+    Ball *b = &balls[rail_idx];
+    int a = rnd_range(13) - 6;
+    rail_idx = -1;
+    if (!b->active) return;
+    b->stuck = 0;
+    b->dx = paddle_dx[a + 16];
+    b->dy = paddle_dy[a + 16];
+    sfx_play(SFX_LAUNCH, 0);
+}
+
+static void rail_tick(void) {
+    if (rail_idx < 0) return;
+    if (!fx[FX_RAIL] || finale) { rail_end(); return; }
+    int cx = (pad_x >> 8) + pad_w / 2, cy = PADDLE_Y - 3;
+    if (!(frame & 3)) particle(cx - 6 + rnd_range(12), cy, 0, -60, 10, 1 + rnd_range(7));
+    if (rail.age >= 44) {                         /* fire: pick the walls' heights and a brick to go through */
+        if (fx[FX_RAIL] < 24) return;             /* no time left for another */
+        rail.age = 0;
+        rail.side ^= 1;
+        rail.ya = FIELD_T + 10 + rnd_range(PADDLE_Y - FIELD_T - 40);
+        rail.yc = FIELD_T + 10 + rnd_range(PADDLE_Y - FIELD_T - 40);
+        rail.bx = FIELD_L + 24 + rnd_range(FIELD_R - FIELD_L - 48);
+        rail.by = FIELD_T + 6;
+        int c = rnd_range(COLS), r = rnd_range(ROWS), skip = rnd() & 3;
+        for (int i = 0; i < COLS * ROWS; i++) {   /* some brick still standing */
+            int t = grid[r][c];
+            if (t && t != B_PORTAL_A && t != B_PORTAL_B && t != B_MIRROR_F && t != B_MIRROR_B) {
+                rail.bx = brick_x(c); rail.by = brick_y(r);
+                if (!skip--) break;
+            }
+            if (++c == COLS) { c = 0; if (++r == ROWS) r = 0; }
+        }
+        if (shake < 10) shake = 10;
+        if (flash < 2) flash = 2;
+        pad_bump = 5;
+        sfx_play(SFX_SNIPE, 0);
+        sfx_play(SFX_EXPLODE, 6);
+        burst(cx, cy, 11, 8, 300);
+    }
+    int age = rail.age++;
+    if (age >= 22) return;                        /* the beam itself lasts a third of a second */
+    int wx0 = rail.side ? FIELD_R - 4 : FIELD_L + 4, wx1 = rail.side ? FIELD_L + 4 : FIELD_R - 4;
+    int px[5] = { cx, wx0, rail.bx, wx1, cx }, py[5] = { cy, rail.ya, rail.by, rail.yc, cy };
+    int kills = 0, left = (age + 1) * 3;          /* it shoots out along its path, then holds */
+    int show = age < 16 || (age & 1);             /* and flickers out */
+    for (int seg = 0; seg < 4; seg++) {
+        int dx = px[seg + 1] - px[seg], dy = py[seg + 1] - py[seg];
+        int n = (iabs(dx) > iabs(dy) ? iabs(dx) : iabs(dy)) / 5;
+        if (n < 1) n = 1;
+        int sx = (dx << 8) / n, sy = (dy << 8) / n, x = px[seg] << 8, y = py[seg] << 8;
+        for (int i = 0; i < n && age < 16 && kills < 2; i++) {    /* a couple of bricks a frame: it eats along its path */
+            x += sx; y += sy;
+            int cell = cell_at(x >> 8, y >> 8);
+            if (cell < 0) continue;
+            int t = grid[cell >> 4][cell & 15];
+            if (t == B_PORTAL_A || t == B_PORTAL_B || t == B_MIRROR_F || t == B_MIRROR_B) continue;
+            hit_brick(cell & 15, cell >> 4, 100);
+            kills++;
+        }
+        /* the beam: a rainbow band turned to the segment's angle, laid end to end */
+        int len = isqrt(dx * dx + dy * dy);
+        if (len < 2 || !show) continue;
+        int ux = (dx << 8) / len, uy = (dy << 8) / len;
+        int pieces = (len + 29) / 30, step = (len << 8) / pieces;
+        int fy = flip ? -uy : uy, turn = (frame >> 1) & 1 ? -1 : 1;       /* shimmer: end for end */
+        s16 *m = &rail_mtx[seg * 4];
+        m[0] = ux * turn; m[1] = fy * turn; m[2] = -fy * turn; m[3] = ux * turn;
+        for (int i = 0; i < pieces && left > 0 && oam_n < oam_limit; i++, left--) {
+            int pos = step / 2 + i * step;
+            int bx = px[seg] + ((ux * pos) >> 16) + shake_x, by = py[seg] + ((uy * pos) >> 16) + shake_y;
+            if (flip) by = SCREEN_H - by;
+            if (bx < -15 || bx > SCREEN_W + 15 || by < -15 || by > SCREEN_H + 15) continue;
+            u16 *o = &oam_buf[oam_n++ * 4];
+            o[0] = ((by - 16) & 0xFF) | 0x0100;
+            o[1] = ((bx - 16) & 0x1FF) | seg << 9 | 2 << 14;
+            o[2] = O_BEAM | 1 << 10 | OP_PARTICLE << 12;
+        }
     }
 }
 
@@ -1431,6 +1626,7 @@ static void clear_effects(void) {
     for (int i = 0; i < MAX_SHOTS; i++) shots[i].active = 0;
     if (shield) { shield = 0; draw_shield(); }
     catch_timer = 0;
+    rail_idx = -1;
 }
 
 static void lose_life(void) {
@@ -1472,6 +1668,7 @@ static void collect(int type) {
     case CAP_GRAVITY: fx[FX_GRAVITY] = fx_time[FX_GRAVITY]; break;
     case CAP_MAGNET: fx[FX_MAGNET] = fx_time[FX_MAGNET]; break;
     case CAP_MAGBALL: fx[FX_MAGBALL] = fx_time[FX_MAGBALL]; sound = SFX_POWER; break;
+    case CAP_RAILGUN: rail_start(); sound = SFX_POWER; break;
     case CAP_REVERSE: fx[FX_REVERSE] = fx_time[FX_REVERSE]; break;
     case CAP_GHOST: fx[FX_GHOST] = fx_time[FX_GHOST]; break;
     case CAP_ANCHOR: fx[FX_ANCHOR] = fx_time[FX_ANCHOR]; break;
@@ -1535,7 +1732,7 @@ static void update_shots(void) {
     int left = pad_x >> 8, right = left + pad_w;
     for (int g = 0; g < 2; g++) {                 /* L fires the left gun, R the right one */
         if (gun_cool[g]) gun_cool[g]--;
-        if (!fx[FX_LASER] || finale || serving || gun_cool[g] || !(keys & (g ? KEY_R : KEY_L))) continue;
+        if (!fx[FX_LASER] || finale || serving || holding || gun_cool[g] || !(keys & (g ? KEY_R : KEY_L))) continue;
         for (int i = 0; i < MAX_SHOTS; i++) {
             Shot *s = &shots[i];
             if (s->active) continue;
@@ -1639,6 +1836,33 @@ static void roll_mutators(void) {
         if (MUT(synergy[i].a) && MUT(synergy[i].b)) syns |= 1u << i;
 }
 
+/* One ordinary brick near the middle of the layout holds the stage's railgun capsule. */
+static void place_rails(void) {
+    int c0 = COLS, c1 = -1, r0 = ROWS, r1 = -1;
+    for (int i = 0; i < 3; i++) rail_cell[i] = 0xFF;
+    for (int r = 0; r < ROWS; r++)
+        for (int c = 0; c < COLS; c++) {
+            if (!grid[r][c]) continue;
+            if (c < c0) c0 = c;
+            if (c > c1) c1 = c;
+            if (r < r0) r0 = r;
+            if (r > r1) r1 = r;
+        }
+    u8 best[6];
+    int dist[6], n = 0;
+    for (int r = 0; r < ROWS; r++)
+        for (int c = 0; c < COLS; c++) {
+            if (grid[r][c] < 1 || grid[r][c] > B_STEEL) continue;
+            int d = iabs(2 * c - c0 - c1) * 2 + iabs(2 * r - r0 - r1), k;     /* cells are twice as wide as tall */
+            if (n < 6) k = n++;
+            else if (dist[5] > d) k = 5;
+            else continue;
+            while (k > 0 && dist[k - 1] > d) { dist[k] = dist[k - 1]; best[k] = best[k - 1]; k--; }
+            dist[k] = d; best[k] = r << 4 | c;
+        }
+    if (n) rail_cell[0] = best[rnd_range(n)];     /* one of the six nearest the centre */
+}
+
 static void load_level(void) {
     const u8 *src = &level_bricks[level * COLS * ROWS];
     roll_mutators();
@@ -1681,6 +1905,7 @@ static void load_level(void) {
     regen_timer = 220;
     void_timer = 60;
     level_time = 0;
+    place_rails();
 
     clear_map(SB_TEXT);
     set_blackout(0);
@@ -1923,7 +2148,7 @@ static void play_game(int start_level) {
                 update_paddle(1);
                 for (int i = 0; i < MAX_BALLS; i++) {
                     Ball *b = &balls[i];
-                    if (!b->active || !b->stuck || b->spare >= pad_oam) continue;
+                    if (!b->active || !b->stuck || i == rail_idx || b->spare >= pad_oam) continue;
                     int x = (pad_x >> 8) + pad_w / 2 + b->stick_off;
                     b->x = x << 8;
                     oam_buf[b->spare * 4 + 1] = (oam_buf[b->spare * 4 + 1] & ~0x1FF) | ((x - 4 + shake_x) & 0x1FF);
@@ -1999,7 +2224,8 @@ static void play_game(int start_level) {
             mutators_tick();
             update_bricks();
             int held = 0;                           /* B throws a held ball; otherwise it is slow-mo */
-            for (int i = 0; i < MAX_BALLS; i++) held |= balls[i].active && balls[i].stuck;
+            for (int i = 0; i < MAX_BALLS; i++) held |= balls[i].active && balls[i].stuck && i != rail_idx;
+            holding = held;
             update_balls();
             draw_magnets();
             if (!finale) sniper_tick();
@@ -2011,13 +2237,19 @@ static void play_game(int start_level) {
                 focus_timer = FOCUS_TIME;
                 sfx_play(SFX_SLOWMO, 0);
             }
-            if (serving) {                          /* the first throw: its path is shown, L and R turn it */
+            rail_tick();
+            if (!(frame & 31))                      /* the bricks holding a railgun glint */
+                for (int i = 0; i < 3; i++)
+                    if (rail_cell[i] != 0xFF)
+                        particle(brick_x(rail_cell[i] & 15) - 6 + rnd_range(12), brick_y(rail_cell[i] >> 4) - 2, 0, -30, 12, 1 + rnd_range(7));
+            if (held) {                             /* a throw: its path is shown, L and R turn it */
                 if (!(frame & 1)) {
                     if ((keys & KEY_L) && serve_aim > -16) serve_aim--;
                     if ((keys & KEY_R) && serve_aim < 16) serve_aim++;
                 }
-                draw_trajectory(20, 1);
-            } else if (MUT(M_TRAJECTORY)) draw_trajectory(12, 0);
+                draw_aim();
+            }
+            if (MUT(M_TRAJECTORY)) draw_trajectory(12, 0);
             update_particles();
             update_paddle(1);
             if (MUT(M_BLACKOUT)) {

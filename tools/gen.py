@@ -236,6 +236,14 @@ def brick(style):
                 cv[y][x] = 3 if ((x + y) // 2) % 2 else 1
         for x in range(1, 14):
             cv[1][x] = 4 if cv[1][x] == 3 else 1
+    elif style == 'bomb':                         # heavy bomb: dark case, glowing frame and core
+        for y in range(1, 6):
+            for x in range(1, 14):
+                edge = y in (1, 5) or x in (1, 13)
+                core = 5 <= x <= 9 and 2 <= y <= 4 and (x, y) not in ((5, 2), (9, 2), (5, 4), (9, 4))
+                cv[y][x] = 3 if edge or core else 1
+        cv[2][6] = cv[2][7] = 4
+        cv[3][3] = cv[3][11] = 4
     elif style in ('portal_a', 'portal_b'):
         for y in range(1, 6):
             for x in range(1, 14):
@@ -611,6 +619,7 @@ ICONS = {
     'MAGNET':  [".rr....cc.", ".rr....cc.", ".##....##.", ".##....##.", ".##....##.", ".###..###.", "..######..", "...gggg..."],
     'GRAVITY': ["....yy....", "....yy....", "..######..", "yy######yy", "yy####ggyy", "..##gggg..", "....yy....", "....yy...."],
     'MAGBALL': ["..######..", "r.######.c", "rr######cc", "rr####ggcc", "r.##gggg.c", "...gggg..."],
+    'RAILGUN': ["r........c", "ry......cc", ".yy....cc.", "..yy..cc..", "...y##c...", "....##....", "..######..", ".gggggggg."],
     'SHRINK':  ["#........#", "##......##", "###.cc.###", "###.cc.###", "##......##", "#........#"],
     'FAST':    ["#...#.....", ".#...#....", "..#...#...", "...#...#..", "..#...#...", ".#...#....", "#...#....."],
     'REVERSE': ["..#.......", ".##.......", "#########.", ".##.......", ".......y..", ".......yy.", ".yyyyyyyyy", ".......yy.", ".......y.."],
@@ -623,6 +632,7 @@ ICON_INK = {'#': 6, 'y': 10, 'c': 12, 'r': 13, 'g': 14, 'k': 15}
 CAPSULES = [
     ('EXPAND', 0), ('MULTI', 1), ('BREAKER', 2), ('LASER', 1), ('CATCH', 0), ('SLOW', 0),
     ('LIFE', 2), ('SHIELD', 1), ('BLAST', 2), ('DOUBLE', 2), ('DIVIDER', 2), ('GRAVITY', 1), ('MAGNET', 1), ('MAGBALL', 1),
+    ('RAILGUN', 2),
     ('SHRINK', 3), ('FAST', 3), ('REVERSE', 4), ('GHOST', 4), ('ANCHOR', 4),
 ]
 CAPSULE_BASES = [(48, 184, 72), (56, 116, 240), (232, 164, 28), (220, 40, 52), (144, 56, 208), (130, 134, 150)]
@@ -662,9 +672,10 @@ PARTICLE_PAL = BRICK_COLOURS + [
 
 # ------------------------------------------------------------------- levels
 CELL = {'.': 0, 'R': 1, 'O': 2, 'Y': 3, 'G': 4, 'C': 5, 'B': 6, 'P': 7, 's': 8, 'S': 9, '#': 10, 'X': 11,
-        '1': 12, '2': 13, '+': 14, 'W': 15, '/': 16, '\\': 17, 'M': 18, '?': 19, 'Z': 20}
+        '1': 12, '2': 13, '+': 14, 'W': 15, '/': 16, '\\': 17, 'M': 18, '?': 19, 'Z': 20, '@': 21}
 GOLD_T, TNT_T, PORTAL_A, PORTAL_B, REGEN_T, GEN_T, MIRROR_F, MIRROR_B, MAGNET_T, HIDDEN_T = range(10, 20)
 SNIPER_T = 20
+BOMB_T = 21
 FIXED = (GOLD_T, PORTAL_A, PORTAL_B, MIRROR_F, MIRROR_B)      # can never be destroyed
 SHIELD_RANGE = 2                                              # generator reach, in cells
 
@@ -697,8 +708,7 @@ def validate(rows):
     while True:
         shield = shielded_cells(rows)
         seen = set()
-        stack = [(-1, r) for r in range(-1, ROWS + 1)] + [(COLS, r) for r in range(-1, ROWS + 1)]
-        stack += [(c, -1) for c in range(COLS)] + [(c, ROWS) for c in range(COLS)]
+        stack = [(c, ROWS) for c in range(COLS)]      # the ball only ever comes up from below: walls on the other sides
         while stack:
             c, r = stack.pop()
             for (nc, nr) in ((c + 1, r), (c - 1, r), (c, r + 1), (c, r - 1)):
@@ -879,6 +889,16 @@ def generate_level(index, attempt):
     return g
 
 
+def heavy_bombs(g, count, seed):
+    """Turns `count` of a level's TNT bricks into heavy bombs."""
+    rng = random.Random(seed)
+    tnt = [(c, r) for r in range(ROWS) for c in range(COLS) if g[r][c] == TNT_T]
+    if not tnt:
+        tnt = [(c, r) for r in range(ROWS) for c in range(COLS) if 1 <= g[r][c] <= 7]
+    for (c, r) in rng.sample(tnt, min(count, len(tnt))):
+        g[r][c] = BOMB_T
+
+
 def generated_levels(first, count):
     names, out = set(), []
     rng = random.Random(4242)
@@ -894,6 +914,8 @@ def generated_levels(first, count):
             if name not in names and len(name) <= 16:
                 names.add(name)
                 break
+        if index >= 29:                           # heavy bombs from stage 30
+            heavy_bombs(g, 1 if index < 44 else 2, 900 + index)
         out.append((name, g))
     return out
 
@@ -984,37 +1006,59 @@ def campaign_level(world, n, attempt):
     return g
 
 
+RAIN_SPIRAL = ("#############.",
+               "#ooooooooooo#.",
+               "#ooooooooooo#.",
+               "#oo#######oo#.",
+               "#oo#ooooo#oo#.",
+               "#oo#ooooo#oo#.",
+               "#oo####oo#oo#.",
+               "#oooooooo#oo#.",
+               "#oooooooo#oo..",
+               "##########oo..")
+
+
 def rain_level(n, rng):
-    """Heavy rain: a vault of gold. Gold all round with a few doors in the
-    floor, bricks packed inside, and gold partitions that keep the balls that
-    get in bouncing around in there."""
+    """Heavy rain: three balls, capsules pouring down, and a different shape
+    of gold on every level for the balls to get caught in."""
     g = [[0] * COLS for _ in range(ROWS)]
-
-    def put(c, r, v):
-        g[r][c] = v
-        g[r][COLS - 1 - c] = v
-
-    bottom = [8, 8, 9, 9, 10][n]                  # the vault is rows 1..bottom, the full width
     k = rng.randint(0, 6)
-    for r in range(1, bottom + 1):
-        for c in range(HALF):
-            if r in (1, bottom) or c == 0:
-                put(c, r, GOLD_T)
-            else:                                 # cool colours: nothing that reads as gold
-                put(c, r, 8 if rng.random() < 0.05 + 0.04 * n else (4, 5, 6, 7, 1)[(r // 2 + c // 2 + k) % 5])
-    for r in ([5], [4, 6], [4, 6], [3, 5, 7], [3, 5, 7])[n]:      # partitions, each with a few bricked-up gaps
-        gaps = rng.sample(range(1, HALF), [3, 3, 2, 2, 2][n])
-        for c in range(1, HALF):
-            if c not in gaps:
-                put(c, r, GOLD_T)
-    inside = [(c, r) for r in range(2, bottom) for c in range(1, HALF) if g[r][c] != GOLD_T]
-    rng.shuffle(inside)
-    for (c, r) in inside[:[0, 0, 1, 2, 3][n]]:    # pillars
-        put(c, r, GOLD_T)
-    for (c, r) in inside[4:5 + n // 2]:
-        put(c, r, TNT_T)
-    for c in rng.sample(range(1, HALF), [3, 3, 2, 2, 1][n]):      # the doors
-        put(c, bottom, 0)
+
+    def brick(c, r):                              # cool colours: nothing that reads as gold
+        return 8 if rng.random() < 0.04 + 0.03 * n else (4, 5, 6, 7, 1)[(r // 2 + c // 2 + k) % 5]
+
+    def fill(rows, cols=range(COLS)):
+        for r in rows:
+            for c in cols:
+                g[r][c] = brick(c, r)
+
+    if n == 0:                                    # no gold at all
+        fill(range(1, 9))
+    elif n == 1:                                  # two gold lines, two exits in each
+        fill(range(1, 8))
+        for c in range(COLS):
+            g[8][c] = 0 if c in (3, 10) else GOLD_T
+            if c not in (1, 12):
+                g[3][c] = GOLD_T
+    elif n == 2:                                  # a spiral
+        for r, line in enumerate(RAIN_SPIRAL):
+            for c, ch in enumerate(line):
+                g[r + 1][c] = GOLD_T if ch == '#' else (brick(c, r + 1) if ch == 'o' else 0)
+    elif n == 3:                                  # a comb: a gold line with two ways in, gold teeth standing on it
+        fill(range(1, 9))
+        for c in range(COLS):
+            g[9][c] = 0 if c in (4, 9) else GOLD_T
+        for r in range(2, 9):
+            for c in (0, 3, 6, 7, 10, 13):
+                g[r][c] = GOLD_T
+    else:                                         # a chessboard: gold on every other square of every other row
+        fill(range(1, 10))
+        for i, r in enumerate(range(1, 10, 2)):
+            for c in range(i & 1, COLS, 2):
+                g[r][c] = GOLD_T
+    free = [(c, r) for r in range(ROWS) for c in range(COLS) if g[r][c] and g[r][c] != GOLD_T]
+    for (c, r) in rng.sample(free, 2 + n // 2):
+        g[r][c] = TNT_T
     return g
 
 
@@ -1028,6 +1072,10 @@ def campaign_levels():
                     break
             else:
                 sys.exit('levels: could not build %s %d' % (name, n + 1))
+            # heavy bombs: a couple late in gold standard, heavy rain and hard mode, plenty in hitman
+            bombs = {0: [0, 0, 1, 1, 2], 2: [1, 1, 1, 2, 2], 5: [1, 2, 2, 3, 3], 6: [1, 1, 2, 2, 2]}.get(world)
+            if bombs and bombs[n]:
+                heavy_bombs(g, bombs[n], 700 + world * 10 + n)
             out.append((name, g))
     return out
 
@@ -1049,7 +1097,7 @@ def main():
                         ('STEEL', 'steel0'), ('STEEL_1', 'steel1'), ('STEEL_2', 'steel2'),
                         ('GOLD', 'gold'), ('TNT', 'tnt'), ('PORTAL_A', 'portal_a'), ('PORTAL_B', 'portal_b'),
                         ('REGEN', 'regen'), ('GEN', 'gen'), ('MIRROR_F', 'mirror_f'), ('MIRROR_B', 'mirror_b'),
-                        ('MAGNET', 'magnet'), ('HIDDEN', 'hidden'), ('SNIPER', 'sniper'), ('OVER_SHIELD', 'over_shield'),
+                        ('MAGNET', 'magnet'), ('HIDDEN', 'hidden'), ('SNIPER', 'sniper'), ('BOMB', 'bomb'), ('OVER_SHIELD', 'over_shield'),
                         ('OVER_ARMOUR', 'over_armour')):
         bg.add_canvas('T_' + name, brick(style))
     for name, kind in (('WALL_V', 'v'), ('WALL_VJ', 'vj'), ('WALL_H', 'h'), ('WALL_HJ', 'hj'), ('WALL_C', 'c')):
@@ -1219,6 +1267,17 @@ def main():
             idx = ob.add(p)
             if size == 3 and col == 1:
                 ob.names['O_PARTICLE'] = idx
+    # railgun beam: a 32x32 sprite with a rainbow band along its middle; the game
+    # turns it to the beam's angle and lays copies end to end
+    cv = canvas(32, 32)
+    for x in range(32):
+        spark = (x * 7) % 11 < 2
+        for i, col in enumerate((1, 2, 3, 11, 11, 5, 6, 7)):
+            cv[12 + i][x] = 11 if spark and i in (1, 2, 5, 6) else col
+        if x & 1:
+            cv[11][x] = 1
+            cv[20][x] = 7
+    ob.add_canvas('O_BEAM', cv)
     for size, name in ((64, 'O_BLAST'), (32, 'O_BLAST_SMALL')):       # explosions: six frames each, fire palette
         for f in range(BLAST_FRAMES):
             idx = ob.add_canvas(None, blast_frame(size, f))

@@ -1,6 +1,6 @@
 # GBANOID
 
-A modern brick breaker for the Game Boy Advance: a 35-stage campaign, 50 classic stages, 19 capsules, portals,
+A modern brick breaker for the Game Boy Advance: a 35-stage campaign, 50 classic stages, 20 capsules, portals,
 mirrors and magnets, and a deck of 22 mutators that reshuffles the rules before
 every stage. Written from scratch in plain C with no SDK, engine or libraries.
 
@@ -37,7 +37,7 @@ Download `gbanoid.gba` from the
 | --- | --- |
 | D-pad left/right | move the paddle |
 | B | slow motion for two seconds: everything crawls except your paddle. 10 charges per life, shown next to the hourglass. With a ball held on the paddle, B throws it instead |
-| L / R | before a serve: turn the aim (the dotted line shows the ball's path). In play: fire the left / right laser gun (when you have the laser) |
+| L / R | while a ball is held (a serve, or a catch): turn the aim - the dotted line shows the path, and a three-ball serve shows all three. In play: fire the left / right laser gun (when you have the laser) |
 | START | pause and list the active mutators (SELECT while paused quits to the title) |
 | Title screen | up/down picks a menu line; left/right switches between campaign and classic mode, changes the starting stage (hold to run through), or turns mutators and music on/off |
 
@@ -70,6 +70,8 @@ Special blocks:
   red line that turns white as it locks on) and fires. A hit knocks the ball
   on to the bullet's course. Catch the bullet on the paddle and it bounces back
   like a ball, and wrecks the brick it lands on.
+- **Heavy bomb** - a bigger charge than TNT: takes out everything within two
+  cells, with a fireball and a shockwave.
 
 ## Campaign
 
@@ -81,23 +83,30 @@ world's set.
 | --- | --- |
 | 1 Gold standard | silver, steel, gold, TNT, hidden |
 | 2 Mirrors | from a few to a hall of mirrors, never in the bottom layer |
-| 3 Heavy rain | a vault of gold with a few doors and gold partitions inside; every serve is three balls and dividers pour down |
+| 3 Heavy rain | every serve is three balls and dividers pour down; the gold changes shape each stage: none, two lines with two gaps each, a spiral, a comb, a chessboard |
 | 4 Cyberpunk | regenerators, shield generators, portals |
 | 5 Magnets | more magnets every stage |
-| 6 Hitman | snipers and TNT |
+| 6 Hitman | snipers, TNT and heavy bombs |
 | 7 Hard mode | everything at once |
 
-Classic mode is the original run of 50 stages; snipers turn up from stage 40.
+Classic mode is the original run of 50 stages; heavy bombs turn up from stage 30 and snipers from stage 40.
 
 ## Capsules
 
 Good (green, blue, gold): wide paddle, multi ball, breaker (ball ploughs through
-everything breakable), laser (a gun on each end of the paddle), catch, slow ball,
+every brick, gold and shielded ones included), laser (a gun on each end of the paddle), catch, slow ball,
 extra life, shield (saves one ball), blast ball (every hit explodes), double
 score, divider (every brick hit splits the ball, up to 40 balls), gravity ball
 (capsules fly to the ball, which collects them, and the ball leans towards the
 nearest brick), magnet (the paddle pulls a falling ball towards itself), magnet
 ball (the leading ball drags nearby bricks and the other balls towards it).
+
+**Railgun** is the rare one: it never drops at random. Each stage has just one,
+held by a brick near the middle of the layout (it glints). The ball turns into a
+rainbow beam fired from the middle of the paddle - out to a side wall, through
+a brick, across to the other wall and back - on a new path every shot, breaking
+everything it crosses, gold included. When it runs out the ball is thrown back
+into play.
 
 Bad (red, purple): shrink, fast ball, reverse controls, ghost ball (flickers out
 of sight), heavy paddle.
